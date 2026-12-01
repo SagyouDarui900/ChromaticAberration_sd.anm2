@@ -1,0 +1,2169 @@
+--label:画面効果
+--information:色ズレ(色収差)
+--filter
+
+--group:基本設定,true
+--track@amount:ズレ量/強さ,-2000.0,2000.0,10.0,0.1
+--track@angle:角度(平行用),-360.0,360.0,0.0,0.1
+--track@center_x:中心X,-4000.0,4000.0,0.0,1.0
+--track@center_y:中心Y,-4000.0,4000.0,0.0,1.0
+--trackgroup@center_x,center_y:中心座標
+--select@mode:モード=0,平行ズレ=0,放射ズレ(倍率)=1,回転ズレ=2
+--hide@angle:mode~=0
+--group
+
+--group:ラジアル設定,true
+--track@radial_deg:回転ラジアル(度),-180.0,180.0,0.0,0.1
+--track@scale:倍率ズレ,-1.0,1.0,0.0,0.01
+--select@scale_mode:倍率方式=0,線形=0,指数=1
+--track@radius:影響範囲,0.01,10.0,1.0,0.01
+--track@falloff:減衰強度,0.0,10.0,0.0,0.1
+--select@falloff_mode:減衰方式=0,標準累乗=0,急峻1=1,急峻2=2,急峻3=3,指数減衰=4
+--group
+
+--group:詳細設定,true
+--track@quality:品質(サンプル数),3,64,8,1
+--track@jitter:ジッター(%),0.0,100.0,0.0,1.0
+--track@bias:片側バイアス,-1.0,1.0,0.0,0.01
+--select@color_order:配色=0,赤(+)・青(-)=0,緑(+)・赤(-)=1,青(+)・緑(-)=2,赤(+)・緑(-)=3,緑(+)・青(-)=4,青(+)・赤(-)=5,連続スペクトル(プリズム)=6,連続スペクトル(逆順)=7
+--select@space_group:色空間カテゴリ=0,標準・知覚色空間=0,非線形シアー・螺旋=1,トーラス・カオス写像=2
+--select@space_std:色空間(標準・知覚)=0,RGB(標準)=0,Oklab(知覚均等)=17,CIELAB(L*a*b*)=18,YCbCr(BT.709)=19,YCoCg(輝度・色差)=20,HSV-C(円柱HSV)=21,LMS(錐体応答)=22,CMY-1(補色反転)=16
+--select@space_nonlin:色空間(非線形)=1,RSS-1(正弦波シアー)=1,FSS-1(黄金比シアー)=2,CSL-1(複素螺旋)=3,HCS-1(双曲線交差)=4,PHS-1(素数調和)=5,CAT-2(光学カタストロフ)=10,BRD-2(ブレイド変換)=11,QRO-2(四元数リボン)=14,HBP-2(双曲プリズム)=15,HEN-2(エノン3Dシアー)=24,SPH-2(球面反対色ねじれ)=25,VTX-2(3軸渦巻き)=27
+--select@space_torus:色空間(トーラス)=6,CSM-1(標準写像トーラス)=6,KSM-1(キック写像トーラス)=7,CFE-1(連分数拡張)=8,ANO-1(アノソフトーラス)=9,TOR-2(整数トーラス)=12,STD-2(二重標準トーラス)=13,ACM-1(3D猫写像トーラス)=23,LCM-1(結合ロジスティック)=26
+--hide@space_std:space_group~=0
+--hide@space_nonlin:space_group~=1
+--hide@space_torus:space_group~=2
+--select@sampler_mode:境界処理=0,端色を延長(clamp)=0,領域外を透明(clip)=1,反転繰り返し(mirror)=2,繰り返し(loop)=3
+--check@auto_expand:領域を自動拡張,true
+--hide@auto_expand:filter==1
+--track@edge_mask:エッジ限定(%),0.0,100.0,0.0,0.1
+--track@edge_thresh:エッジしきい値,0.0,100.0,10.0,0.1
+--check@hide_orig:元画像を表示しない,false
+--track@mix_rate:元画像ブレンド(%),0.0,100.0,0.0,0.1
+--group
+
+--[[pixelshader@omni_ca_rgb:
+cbuffer Params : register(b0) {
+    float4 param_geom;         // x: amount, y: cos_a, z: sin_a, w: quality
+    float4 param_mode;         // x: mode, y: color_order, z: hide_orig, w: mix_rate
+    float4 param_center;       // xy: center_px, z: bias, w: falloff
+    float4 param_res;          // xy: resolution, zw: inverse resolution
+    float4 param_extra;        // x: radius, y: radial_rad, z: scale, w: scale_mode
+    float4 param_shape;        // x: falloff_mode, y: color_space, zw: orig_res
+    float4 param_fx;           // x: edge_mask, y: edge_thresh, z: jitter, w: sampler_mode
+    float4 orig_uv_rect;       // xy: uv_min, zw: uv_max
+    float4 sample_weights[64]; // xyz: cw_base (r,g,b), w: t (0.0..1.0)
+};
+
+Texture2D tex : register(t0);
+Texture2D<float> rand_tex : register(t1);
+SamplerState smp : register(s0);
+
+float3 srgb_to_linear(float3 c)
+{
+    float3 safe_c = max(c, 0.0);
+    float3 lo = safe_c / 12.92;
+    float3 hi = pow(max((safe_c + 0.055) / 1.055, 0.0), 2.4);
+    return lerp(lo, hi, step(0.04045, safe_c));
+}
+
+float3 linear_to_srgb(float3 c)
+{
+    float3 safe_c = max(c, 0.0);
+    float3 lo = safe_c * 12.92;
+    float3 hi = 1.055 * pow(max(safe_c, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, safe_c));
+}
+
+// 係数変更時は Lua側 および omni_ca_perc / omni_ca_ext と同期すること
+float3 eval_color_weight(int order, float t)
+{
+    float3 res = float3(0.0, 0.0, 0.0);
+    if (order >= 6) {
+        float u = (order == 7) ? (1.0 - t) : t;
+        float r_spec = exp(-18.0 * (u - 0.06) * (u - 0.06))
+                     + 0.45 * exp(-28.0 * (u - 0.26) * (u - 0.26))
+                     + 0.35 * exp(-35.0 * (u - 0.96) * (u - 0.96));
+        float g_spec = exp(-16.0 * (u - 0.44) * (u - 0.44))
+                     + 0.40 * exp(-28.0 * (u - 0.26) * (u - 0.26));
+        float b_spec = exp(-15.0 * (u - 0.78) * (u - 0.78))
+                     + 0.30 * exp(-35.0 * (u - 0.96) * (u - 0.96));
+        res = float3(r_spec, g_spec, b_spec);
+    } else {
+        float d1 = (t - 1.0) * 4.0;
+        float d2 = (t - 0.5) * 4.0;
+        float d3 = t * 4.0;
+        float w1 = exp(-0.5 * d1 * d1);
+        float w2 = exp(-0.5 * d2 * d2);
+        float w3 = exp(-0.5 * d3 * d3);
+
+        if (order == 1) {
+            res = float3(w3, w1, w2);
+        } else if (order == 2) {
+            res = float3(w2, w3, w1);
+        } else if (order == 3) {
+            res = float3(w1, w3, w2);
+        } else if (order == 4) {
+            res = float3(w2, w1, w3);
+        } else if (order == 5) {
+            res = float3(w3, w2, w1);
+        } else {
+            res = float3(w1, w2, w3);
+        }
+    }
+    return res;
+}
+
+float get_falloff(float distance_px, float radius_px, float power, int mode)
+{
+    float res = 1.0;
+    float normalized = max(distance_px / max(radius_px, 0.0001), 0.0);
+    power = max(power, 0.0);
+    if (mode == 1) {
+        power = max(power, 3.0);
+    } else if (mode == 2) {
+        power = max(power, 4.0);
+    } else if (mode == 3) {
+        power = max(power, 6.0);
+    }
+
+    if (mode == 4) {
+        power = max(power, 2.0);
+        float numerator = exp2(min(normalized * power, 64.0)) - 1.0;
+        float denominator = max(exp2(power) - 1.0, 0.0001);
+        res = min(numerator / denominator, 1000000.0);
+    } else if (power > 0.0001) {
+        res = min(pow(max(normalized, 1e-6), power), 1000000.0);
+    }
+    return res;
+}
+
+float4 sample_with_boundary(float2 sample_uv, int s_mode)
+{
+    float4 res = float4(0.0, 0.0, 0.0, 0.0);
+    float2 rect_min = orig_uv_rect.xy;
+    float2 rect_size = max(orig_uv_rect.zw - rect_min, 1e-6);
+    float2 local_uv = (sample_uv - rect_min) / rect_size;
+
+    bool in_bounds = true;
+    if (s_mode == 1) {
+        if (local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0) {
+            in_bounds = false;
+        }
+    } else if (s_mode == 2) {
+        float2 m = frac(local_uv * 0.5) * 2.0;
+        local_uv = 1.0 - abs(m - 1.0);
+    } else if (s_mode == 3) {
+        local_uv = frac(local_uv);
+    } else {
+        float2 half_texel = 0.5 * param_res.zw / rect_size;
+        local_uv = clamp(local_uv, half_texel, 1.0 - half_texel);
+    }
+
+    if (in_bounds) {
+        float2 tex_uv = rect_min + local_uv * rect_size;
+        float4 c = tex.SampleLevel(smp, tex_uv, 0.0);
+        if (c.a > 1e-6) {
+            res = float4(max(c.rgb, 0.0), saturate(c.a));
+        }
+    }
+    return res;
+}
+
+float calc_luma(float4 premul_col)
+{
+    return dot(premul_col.rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+float4 omni_ca_rgb(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float4 orig = tex.SampleLevel(smp, uv, 0.0);
+    orig = (orig.a > 1e-6) ? float4(max(orig.rgb, 0.0), saturate(orig.a)) : float4(0.0, 0.0, 0.0, 0.0);
+    float4 out_col = orig;
+
+    int q = (int)round(param_geom.w);
+    int order = (int)round(param_mode.y);
+    float amount_val = param_geom.x;
+    float mode_val = param_mode.x;
+    float hide_val = param_mode.z;
+
+    float2 res = param_res.xy;
+    float2 inv_res = param_res.zw;
+    float2 center_px = param_center.xy;
+    float bias_val = clamp(param_center.z, -1.0, 1.0);
+    float falloff_power = max(param_center.w, 0.0);
+    float radius_scale = max(param_extra.x, 0.01);
+    float radial_amount = param_extra.y;
+    float scale_amount = param_extra.z;
+    int scale_mode = (int)round(param_extra.w);
+    int falloff_mode = (int)round(param_shape.x);
+    float edge_mask_rate = clamp(param_fx.x * 0.01, 0.0, 1.0);
+    float edge_thresh_val = clamp(param_fx.y * 0.01, 0.0, 1.0);
+    float jitter_rate = clamp(param_fx.z * 0.01, 0.0, 1.0);
+    int s_mode = (int)round(param_fx.w);
+
+    float2 p_px = uv * res;
+    float2 d_px = p_px - center_px;
+
+    float step_factor = (q > 1) ? (1.0 / float(q - 1)) : 0.0;
+    float2 orig_res = (param_shape.z > 0.0) ? param_shape.zw : res;
+    float2 half_size = max(orig_res * 0.5, 1e-5);
+    float normalized_radius = length(d_px / half_size) / max(radius_scale, 0.0001);
+    float falloff = get_falloff(normalized_radius, 1.0, falloff_power, falloff_mode);
+
+    bool base_no_shift = (abs(amount_val) * falloff <= 1e-5)
+                      && (abs(radial_amount) * falloff <= 1e-6)
+                      && (abs(scale_amount) * falloff <= 1e-6);
+
+    if (!base_no_shift || hide_val >= 0.5) {
+        [branch]
+        if (edge_mask_rate > 0.0001 && !base_no_shift) {
+            float2 uv_min = orig_uv_rect.xy + inv_res * 0.5;
+            float2 uv_max = orig_uv_rect.zw - inv_res * 0.5;
+            float lum_l = calc_luma(tex.SampleLevel(smp, clamp(uv - float2(inv_res.x, 0.0), uv_min, uv_max), 0.0));
+            float lum_r = calc_luma(tex.SampleLevel(smp, clamp(uv + float2(inv_res.x, 0.0), uv_min, uv_max), 0.0));
+            float lum_u = calc_luma(tex.SampleLevel(smp, clamp(uv - float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
+            float lum_d = calc_luma(tex.SampleLevel(smp, clamp(uv + float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
+            float grad = length(float2(lum_r - lum_l, lum_d - lum_u));
+            float edge_factor = smoothstep(edge_thresh_val * 0.25, max(edge_thresh_val, 0.001), grad);
+            falloff *= lerp(1.0, edge_factor, edge_mask_rate);
+        }
+
+        float base_rand = 0.0;
+        bool use_jitter = (jitter_rate > 0.0001 && q > 1);
+        [branch]
+        if (use_jitter) {
+            int2 rand_coord = int2(pos.xy) & 255;
+            base_rand = rand_tex.Load(int3(rand_coord, 0));
+        }
+
+        float s_min = -1.0 + max(bias_val, 0.0);
+        float s_max = 1.0 + min(bias_val, 0.0);
+        float s_span = s_max - s_min;
+
+        bool has_radial = abs(radial_amount) > 0.0001;
+        bool has_scale = abs(scale_amount) > 0.0001;
+        float2 center_uv = center_px * inv_res;
+        float2 dir = float2(param_geom.y, param_geom.z);
+
+        float3 sum_lin_rgb  = float3(0.0, 0.0, 0.0);
+        float3 sum_alpha_ch = float3(0.0, 0.0, 0.0);
+        float3 sum_w        = float3(0.0, 0.0, 0.0);
+        float  sum_black_a  = 0.0;
+        float  sum_total_w  = 0.0;
+
+        float suppress_width = max(0.25, step_factor * 1.15);
+
+        [loop]
+        for (int i = 0; i < q; ++i) {
+            float4 sw = sample_weights[i];
+            float t = sw.w;
+            float3 cw_base = sw.xyz;
+
+            if (use_jitter) {
+                float j_offset = frac(base_rand + float(i) * 0.61803398875) - 0.5;
+                t = clamp(t + j_offset * step_factor * jitter_rate, 0.0, 1.0);
+                cw_base = eval_color_weight(order, t);
+            }
+
+            float s = s_min + t * s_span;
+            float2 sample_uv = uv;
+            float signed_amount = amount_val * s * falloff;
+
+            if (mode_val < 0.5) {
+                sample_uv = uv + (dir * signed_amount) * inv_res;
+            } else if (mode_val < 1.5) {
+                float scale_factor = max(1.0 + signed_amount * 0.001, 0.01);
+                sample_uv = center_uv + (d_px * scale_factor) * inv_res;
+            } else {
+                float rot_angle = signed_amount * 0.001;
+                float sin_r, cos_r;
+                sincos(rot_angle, sin_r, cos_r);
+                float2 rotated_d = float2(
+                    d_px.x * cos_r - d_px.y * sin_r,
+                    d_px.x * sin_r + d_px.y * cos_r
+                );
+                sample_uv = center_uv + rotated_d * inv_res;
+            }
+
+            if (has_radial) {
+                float radial_angle = radial_amount * s * falloff;
+                float radial_sin, radial_cos;
+                sincos(radial_angle, radial_sin, radial_cos);
+                float2 sample_d_px = (sample_uv - center_uv) * res;
+                float2 rot_sample_px = float2(
+                    sample_d_px.x * radial_cos - sample_d_px.y * radial_sin,
+                    sample_d_px.x * radial_sin + sample_d_px.y * radial_cos
+                );
+                sample_uv = center_uv + rot_sample_px * inv_res;
+            }
+
+            if (has_scale) {
+                float scale_delta = scale_amount * s * falloff;
+                float channel_scale = (scale_mode == 1)
+                    ? exp(clamp(scale_delta, -4.60517, 16.0))
+                    : max(1.0 + scale_delta, 0.01);
+                sample_uv = center_uv + (sample_uv - center_uv) * channel_scale;
+            }
+
+            float4 smp_col = sample_with_boundary(sample_uv, s_mode);
+
+            float suppress = (hide_val > 0.5)
+                ? smoothstep(0.0, suppress_width, abs(s))
+                : 1.0;
+            float3 cw = cw_base * suppress;
+            float total_cw = cw.r + cw.g + cw.b;
+
+            float3 straight_srgb = (smp_col.a > 1e-6)
+                ? (smp_col.rgb / smp_col.a)
+                : float3(0.0, 0.0, 0.0);
+
+            float max_ch = max(straight_srgb.r, max(straight_srgb.g, straight_srgb.b));
+            float black_alpha = max(1.0 - max_ch, 0.0) * smp_col.a;
+            sum_black_a += black_alpha * total_cw;
+            sum_total_w += total_cw;
+
+            float3 alpha_cw = smp_col.a * cw;
+            sum_alpha_ch += alpha_cw;
+            sum_w        += cw;
+
+            if (smp_col.a > 1e-6) {
+                sum_lin_rgb += srgb_to_linear(straight_srgb) * alpha_cw;
+            }
+        }
+
+        float fallback_a = (hide_val > 0.5) ? 0.0 : orig.a;
+        float3 channel_a = saturate(float3(
+            (sum_w.r > 1e-7) ? (sum_alpha_ch.r / sum_w.r) : fallback_a,
+            (sum_w.g > 1e-7) ? (sum_alpha_ch.g / sum_w.g) : fallback_a,
+            (sum_w.b > 1e-7) ? (sum_alpha_ch.b / sum_w.b) : fallback_a
+        ));
+
+        float3 straight_lin = float3(
+            (sum_alpha_ch.r > 1e-7) ? (sum_lin_rgb.r / sum_alpha_ch.r) : 0.0,
+            (sum_alpha_ch.g > 1e-7) ? (sum_lin_rgb.g / sum_alpha_ch.g) : 0.0,
+            (sum_alpha_ch.b > 1e-7) ? (sum_lin_rgb.b / sum_alpha_ch.b) : 0.0
+        );
+
+        float3 out_premult_srgb = linear_to_srgb(max(straight_lin, 0.0)) * channel_a;
+        float avg_black_a = (sum_total_w > 1e-7) ? (sum_black_a / sum_total_w) : 0.0;
+        float max_rgb = max(out_premult_srgb.r, max(out_premult_srgb.g, out_premult_srgb.b));
+        float out_alpha = saturate(max(max_rgb, avg_black_a));
+        float4 final_color = float4(out_premult_srgb, out_alpha);
+
+        float mix_factor = clamp(param_mode.w * 0.01, 0.0, 1.0);
+        out_col = (mix_factor <= 0.0) ? final_color : lerp(final_color, orig, mix_factor);
+    }
+
+    return out_col;
+}
+]]
+
+--[[pixelshader@omni_ca_perc:
+cbuffer Params : register(b0) {
+    float4 param_geom;         // x: amount, y: cos_a, z: sin_a, w: quality
+    float4 param_mode;         // x: mode, y: color_order, z: hide_orig, w: mix_rate
+    float4 param_center;       // xy: center_px, z: bias, w: falloff
+    float4 param_res;          // xy: resolution, zw: inverse resolution
+    float4 param_extra;        // x: radius, y: radial_rad, z: scale, w: scale_mode
+    float4 param_shape;        // x: falloff_mode, y: color_space, zw: orig_res
+    float4 param_fx;           // x: edge_mask, y: edge_thresh, z: jitter, w: sampler_mode
+    float4 orig_uv_rect;       // xy: uv_min, zw: uv_max
+    float4 sample_weights[64]; // xyz: cw_base (r,g,b), w: t (0.0..1.0)
+};
+
+Texture2D tex : register(t0);
+Texture2D<float> rand_tex : register(t1);
+SamplerState smp : register(s0);
+
+static const float TWO_PI = 6.28318530717958647692;
+
+float3 srgb_to_linear(float3 c)
+{
+    float3 safe_c = max(c, 0.0);
+    float3 lo = safe_c / 12.92;
+    float3 hi = pow(max((safe_c + 0.055) / 1.055, 0.0), 2.4);
+    return lerp(lo, hi, step(0.04045, safe_c));
+}
+
+float3 linear_to_srgb(float3 c)
+{
+    float3 safe_c = max(c, 0.0);
+    float3 lo = safe_c * 12.92;
+    float3 hi = 1.055 * pow(max(safe_c, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, safe_c));
+}
+
+float cbrt_signed(float v)
+{
+    return sign(v) * pow(max(abs(v), 1e-12), 1.0 / 3.0);
+}
+
+float wrap01(float value)
+{
+    return value - floor(value);
+}
+
+// 16: CMY-1 — Cyan-Magenta-Yellow
+float3 cmy_forward(float3 color)
+{
+    return 1.0 - saturate(color);
+}
+
+float3 cmy_inverse(float3 value)
+{
+    return 1.0 - saturate(value);
+}
+
+// 17: Oklab — Perceptual Uniform Color Space
+float3 oklab_forward(float3 color)
+{
+    float3 lin = srgb_to_linear(color);
+    float l = 0.4122214708 * lin.r + 0.5363325363 * lin.g + 0.0514459929 * lin.b;
+    float m = 0.2119034982 * lin.r + 0.6806995451 * lin.g + 0.1073969566 * lin.b;
+    float s = 0.0883024619 * lin.r + 0.2817188376 * lin.g + 0.6299787005 * lin.b;
+
+    float l_ = cbrt_signed(l);
+    float m_ = cbrt_signed(m);
+    float s_ = cbrt_signed(s);
+
+    return float3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_);
+}
+
+float3 oklab_inverse(float3 value)
+{
+    float l_ = value.x + 0.3963377774 * value.y + 0.2158037573 * value.z;
+    float m_ = value.x - 0.1055613458 * value.y - 0.0638541728 * value.z;
+    float s_ = value.x - 0.0894841775 * value.y - 1.2914855480 * value.z;
+
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+
+    float3 lin = float3(
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s);
+    return linear_to_srgb(lin);
+}
+
+// 18: CIELAB — CIE L*a*b* (D65)
+float lab_f(float t)
+{
+    const float eps = 216.0 / 24389.0;
+    const float kappa = 24389.0 / 27.0;
+    return (t > eps) ? cbrt_signed(t) : ((kappa * t + 16.0) / 116.0);
+}
+
+float lab_f_inv(float f)
+{
+    const float eps = 216.0 / 24389.0;
+    const float kappa = 24389.0 / 27.0;
+    float f3 = f * f * f;
+    return (f3 > eps) ? f3 : ((116.0 * f - 16.0) / kappa);
+}
+
+float3 cielab_forward(float3 color)
+{
+    float3 lin = srgb_to_linear(color);
+    float x = (0.4124564 * lin.r + 0.3575761 * lin.g + 0.1804375 * lin.b) / 0.95047;
+    float y = (0.2126729 * lin.r + 0.7151522 * lin.g + 0.0721750 * lin.b);
+    float z = (0.0193339 * lin.r + 0.1191920 * lin.g + 0.9503041 * lin.b) / 1.08883;
+
+    float fx = lab_f(x);
+    float fy = lab_f(y);
+    float fz = lab_f(z);
+
+    return float3(
+        (116.0 * fy - 16.0) * 0.01,
+        5.0 * (fx - fy),
+        2.0 * (fy - fz));
+}
+
+float3 cielab_inverse(float3 value)
+{
+    float fy = (value.x * 100.0 + 16.0) / 116.0;
+    float fx = value.y * 0.2 + fy;
+    float fz = fy - value.z * 0.5;
+
+    float x = lab_f_inv(fx) * 0.95047;
+    float y = lab_f_inv(fy);
+    float z = lab_f_inv(fz) * 1.08883;
+
+    float3 lin = float3(
+        3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+        -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+        0.0556434 * x - 0.2040259 * y + 1.0572252 * z);
+    return linear_to_srgb(lin);
+}
+
+// 19: YCbCr — BT.709 Luma & Chroma
+float3 ycbcr_forward(float3 color)
+{
+    float y = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    float cb = (color.b - y) / 1.8556;
+    float cr = (color.r - y) / 1.5748;
+    return float3(y, cb, cr);
+}
+
+float3 ycbcr_inverse(float3 value)
+{
+    float r = value.x + 1.5748 * value.z;
+    float b = value.x + 1.8556 * value.y;
+    float g = (value.x - 0.2126 * r - 0.0722 * b) / 0.7152;
+    return float3(r, g, b);
+}
+
+// 20: YCoCg — Luma, Orange & Green Chroma
+float3 ycocg_forward(float3 color)
+{
+    float co = color.r - color.b;
+    float t = color.b + co * 0.5;
+    float cg = color.g - t;
+    float y = t + cg * 0.5;
+    return float3(y, co, cg);
+}
+
+float3 ycocg_inverse(float3 value)
+{
+    float t = value.x - value.z * 0.5;
+    float g = value.z + t;
+    float b = t - value.y * 0.5;
+    float r = b + value.y;
+    return float3(r, g, b);
+}
+
+// 21: HSV-C — Cylindrical Cartesian HSV
+float3 rgb2hsv(float3 c)
+{
+    float4 K = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    float4 p = lerp(float4(c.bg, K.wz), float4(c.gb, K.xy), step(c.b, c.g));
+    float4 q = lerp(float4(p.xyw, c.r), float4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return float3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+float3 hsv2rgb(float3 c)
+{
+    float4 K = float4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    float3 p = abs(frac(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * lerp(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+float3 hsvc_forward(float3 color)
+{
+    float3 hsv = rgb2hsv(color);
+    float s_ang, c_ang;
+    sincos(TWO_PI * hsv.x, s_ang, c_ang);
+    return float3(hsv.y * c_ang, hsv.y * s_ang, hsv.z);
+}
+
+float3 hsvc_inverse(float3 value)
+{
+    float sat = length(value.xy);
+    float hue = (sat > 1e-6) ? wrap01(atan2(value.y, value.x) / TWO_PI) : 0.0;
+    return hsv2rgb(float3(hue, sat, value.z));
+}
+
+// 22: LMS — Cone Response Space (Hunt-Pointer-Estevez)
+float3 lms_forward(float3 color)
+{
+    float3 lin = srgb_to_linear(color);
+    return float3(
+        0.31399022 * lin.r + 0.63951294 * lin.g + 0.04649755 * lin.b,
+        0.15537241 * lin.r + 0.75789446 * lin.g + 0.08670142 * lin.b,
+        0.01775239 * lin.r + 0.10944209 * lin.g + 0.87256922 * lin.b);
+}
+
+float3 lms_inverse(float3 value)
+{
+    float3 lin = float3(
+        5.47221206 * value.x - 4.64196010 * value.y + 0.16963708 * value.z,
+        -1.12524190 * value.x + 2.29317094 * value.y - 0.16789520 * value.z,
+        0.02980165 * value.x - 0.19318073 * value.y + 1.16364789 * value.z);
+    return linear_to_srgb(lin);
+}
+
+float3 perc_forward(float3 color, int color_space)
+{
+    float3 res = color;
+    [branch]
+    switch (color_space) {
+        case 16: res = cmy_forward(color); break;
+        case 17: res = oklab_forward(color); break;
+        case 18: res = cielab_forward(color); break;
+        case 19: res = ycbcr_forward(color); break;
+        case 20: res = ycocg_forward(color); break;
+        case 21: res = hsvc_forward(color); break;
+        case 22: res = lms_forward(color); break;
+        default: res = color; break;
+    }
+    return res;
+}
+
+float3 perc_inverse(float3 value, int color_space)
+{
+    float3 res = value;
+    [branch]
+    switch (color_space) {
+        case 16: res = cmy_inverse(value); break;
+        case 17: res = oklab_inverse(value); break;
+        case 18: res = cielab_inverse(value); break;
+        case 19: res = ycbcr_inverse(value); break;
+        case 20: res = ycocg_inverse(value); break;
+        case 21: res = hsvc_inverse(value); break;
+        case 22: res = lms_inverse(value); break;
+        default: res = value; break;
+    }
+    return res;
+}
+
+float3 eval_color_weight(int order, float t)
+{
+    float3 res = float3(0.0, 0.0, 0.0);
+    if (order >= 6) {
+        float u = (order == 7) ? (1.0 - t) : t;
+        float r_spec = exp(-18.0 * (u - 0.06) * (u - 0.06))
+                     + 0.45 * exp(-28.0 * (u - 0.26) * (u - 0.26))
+                     + 0.35 * exp(-35.0 * (u - 0.96) * (u - 0.96));
+        float g_spec = exp(-16.0 * (u - 0.44) * (u - 0.44))
+                     + 0.40 * exp(-28.0 * (u - 0.26) * (u - 0.26));
+        float b_spec = exp(-15.0 * (u - 0.78) * (u - 0.78))
+                     + 0.30 * exp(-35.0 * (u - 0.96) * (u - 0.96));
+        res = float3(r_spec, g_spec, b_spec);
+    } else {
+        float d1 = (t - 1.0) * 4.0;
+        float d2 = (t - 0.5) * 4.0;
+        float d3 = t * 4.0;
+        float w1 = exp(-0.5 * d1 * d1);
+        float w2 = exp(-0.5 * d2 * d2);
+        float w3 = exp(-0.5 * d3 * d3);
+
+        if (order == 1) {
+            res = float3(w3, w1, w2);
+        } else if (order == 2) {
+            res = float3(w2, w3, w1);
+        } else if (order == 3) {
+            res = float3(w1, w3, w2);
+        } else if (order == 4) {
+            res = float3(w2, w1, w3);
+        } else if (order == 5) {
+            res = float3(w3, w2, w1);
+        } else {
+            res = float3(w1, w2, w3);
+        }
+    }
+    return res;
+}
+
+float get_falloff(float distance_px, float radius_px, float power, int mode)
+{
+    float res = 1.0;
+    float normalized = max(distance_px / max(radius_px, 0.0001), 0.0);
+    power = max(power, 0.0);
+    if (mode == 1) {
+        power = max(power, 3.0);
+    } else if (mode == 2) {
+        power = max(power, 4.0);
+    } else if (mode == 3) {
+        power = max(power, 6.0);
+    }
+
+    if (mode == 4) {
+        power = max(power, 2.0);
+        float numerator = exp2(min(normalized * power, 64.0)) - 1.0;
+        float denominator = max(exp2(power) - 1.0, 0.0001);
+        res = min(numerator / denominator, 1000000.0);
+    } else if (power > 0.0001) {
+        res = min(pow(max(normalized, 1e-6), power), 1000000.0);
+    }
+    return res;
+}
+
+float4 sample_with_boundary(float2 sample_uv, int s_mode)
+{
+    float4 res = float4(0.0, 0.0, 0.0, 0.0);
+    float2 rect_min = orig_uv_rect.xy;
+    float2 rect_size = max(orig_uv_rect.zw - rect_min, 1e-6);
+    float2 local_uv = (sample_uv - rect_min) / rect_size;
+
+    bool in_bounds = true;
+    if (s_mode == 1) {
+        if (local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0) {
+            in_bounds = false;
+        }
+    } else if (s_mode == 2) {
+        float2 m = frac(local_uv * 0.5) * 2.0;
+        local_uv = 1.0 - abs(m - 1.0);
+    } else if (s_mode == 3) {
+        local_uv = frac(local_uv);
+    } else {
+        float2 half_texel = 0.5 * param_res.zw / rect_size;
+        local_uv = clamp(local_uv, half_texel, 1.0 - half_texel);
+    }
+
+    if (in_bounds) {
+        float2 tex_uv = rect_min + local_uv * rect_size;
+        float4 c = tex.SampleLevel(smp, tex_uv, 0.0);
+        if (c.a > 1e-6) {
+            res = float4(max(c.rgb, 0.0), saturate(c.a));
+        }
+    }
+    return res;
+}
+
+float calc_luma(float4 premul_col)
+{
+    return dot(premul_col.rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+float4 omni_ca_perc(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float4 orig = tex.SampleLevel(smp, uv, 0.0);
+    orig = (orig.a > 1e-6) ? float4(max(orig.rgb, 0.0), saturate(orig.a)) : float4(0.0, 0.0, 0.0, 0.0);
+    float4 out_col = orig;
+
+    int q = (int)round(param_geom.w);
+    int order = (int)round(param_mode.y);
+    float amount_val = param_geom.x;
+    float mode_val = param_mode.x;
+    float hide_val = param_mode.z;
+
+    float2 res = param_res.xy;
+    float2 inv_res = param_res.zw;
+    float2 center_px = param_center.xy;
+    float bias_val = clamp(param_center.z, -1.0, 1.0);
+    float falloff_power = max(param_center.w, 0.0);
+    float radius_scale = max(param_extra.x, 0.01);
+    float radial_amount = param_extra.y;
+    float scale_amount = param_extra.z;
+    int scale_mode = (int)round(param_extra.w);
+    int falloff_mode = (int)round(param_shape.x);
+    int color_space = (int)round(param_shape.y);
+    float edge_mask_rate = clamp(param_fx.x * 0.01, 0.0, 1.0);
+    float edge_thresh_val = clamp(param_fx.y * 0.01, 0.0, 1.0);
+    float jitter_rate = clamp(param_fx.z * 0.01, 0.0, 1.0);
+    int s_mode = (int)round(param_fx.w);
+
+    float2 p_px = uv * res;
+    float2 d_px = p_px - center_px;
+
+    float step_factor = (q > 1) ? (1.0 / float(q - 1)) : 0.0;
+    float2 orig_res = (param_shape.z > 0.0) ? param_shape.zw : res;
+    float2 half_size = max(orig_res * 0.5, 1e-5);
+    float normalized_radius = length(d_px / half_size) / max(radius_scale, 0.0001);
+    float falloff = get_falloff(normalized_radius, 1.0, falloff_power, falloff_mode);
+
+    bool base_no_shift = (abs(amount_val) * falloff <= 1e-5)
+                      && (abs(radial_amount) * falloff <= 1e-6)
+                      && (abs(scale_amount) * falloff <= 1e-6);
+
+    if (!base_no_shift || hide_val >= 0.5) {
+        [branch]
+        if (edge_mask_rate > 0.0001 && !base_no_shift) {
+            float2 uv_min = orig_uv_rect.xy + inv_res * 0.5;
+            float2 uv_max = orig_uv_rect.zw - inv_res * 0.5;
+            float lum_l = calc_luma(tex.SampleLevel(smp, clamp(uv - float2(inv_res.x, 0.0), uv_min, uv_max), 0.0));
+            float lum_r = calc_luma(tex.SampleLevel(smp, clamp(uv + float2(inv_res.x, 0.0), uv_min, uv_max), 0.0));
+            float lum_u = calc_luma(tex.SampleLevel(smp, clamp(uv - float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
+            float lum_d = calc_luma(tex.SampleLevel(smp, clamp(uv + float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
+            float grad = length(float2(lum_r - lum_l, lum_d - lum_u));
+            float edge_factor = smoothstep(edge_thresh_val * 0.25, max(edge_thresh_val, 0.001), grad);
+            falloff *= lerp(1.0, edge_factor, edge_mask_rate);
+        }
+
+        float base_rand = 0.0;
+        bool use_jitter = (jitter_rate > 0.0001 && q > 1);
+        [branch]
+        if (use_jitter) {
+            int2 rand_coord = int2(pos.xy) & 255;
+            base_rand = rand_tex.Load(int3(rand_coord, 0));
+        }
+
+        float s_min = -1.0 + max(bias_val, 0.0);
+        float s_max = 1.0 + min(bias_val, 0.0);
+        float s_span = s_max - s_min;
+
+        bool has_radial = abs(radial_amount) > 0.0001;
+        bool has_scale = abs(scale_amount) > 0.0001;
+        float2 center_uv = center_px * inv_res;
+        float2 dir = float2(param_geom.y, param_geom.z);
+
+        float3 sum_space    = float3(0.0, 0.0, 0.0);
+        float3 sum_alpha_ch = float3(0.0, 0.0, 0.0);
+        float3 sum_w        = float3(0.0, 0.0, 0.0);
+        float  sum_black_a  = 0.0;
+        float  sum_total_w  = 0.0;
+
+        float suppress_width = max(0.25, step_factor * 1.15);
+
+        [loop]
+        for (int i = 0; i < q; ++i) {
+            float4 sw = sample_weights[i];
+            float t = sw.w;
+            float3 cw_base = sw.xyz;
+
+            if (use_jitter) {
+                float j_offset = frac(base_rand + float(i) * 0.61803398875) - 0.5;
+                t = clamp(t + j_offset * step_factor * jitter_rate, 0.0, 1.0);
+                cw_base = eval_color_weight(order, t);
+            }
+
+            float s = s_min + t * s_span;
+            float2 sample_uv = uv;
+            float signed_amount = amount_val * s * falloff;
+
+            if (mode_val < 0.5) {
+                sample_uv = uv + (dir * signed_amount) * inv_res;
+            } else if (mode_val < 1.5) {
+                float scale_factor = max(1.0 + signed_amount * 0.001, 0.01);
+                sample_uv = center_uv + (d_px * scale_factor) * inv_res;
+            } else {
+                float rot_angle = signed_amount * 0.001;
+                float sin_r, cos_r;
+                sincos(rot_angle, sin_r, cos_r);
+                float2 rotated_d = float2(
+                    d_px.x * cos_r - d_px.y * sin_r,
+                    d_px.x * sin_r + d_px.y * cos_r
+                );
+                sample_uv = center_uv + rotated_d * inv_res;
+            }
+
+            if (has_radial) {
+                float radial_angle = radial_amount * s * falloff;
+                float radial_sin, radial_cos;
+                sincos(radial_angle, radial_sin, radial_cos);
+                float2 sample_d_px = (sample_uv - center_uv) * res;
+                float2 rot_sample_px = float2(
+                    sample_d_px.x * radial_cos - sample_d_px.y * radial_sin,
+                    sample_d_px.x * radial_sin + sample_d_px.y * radial_cos
+                );
+                sample_uv = center_uv + rot_sample_px * inv_res;
+            }
+
+            if (has_scale) {
+                float scale_delta = scale_amount * s * falloff;
+                float channel_scale = (scale_mode == 1)
+                    ? exp(clamp(scale_delta, -4.60517, 16.0))
+                    : max(1.0 + scale_delta, 0.01);
+                sample_uv = center_uv + (sample_uv - center_uv) * channel_scale;
+            }
+
+            float4 smp_col = sample_with_boundary(sample_uv, s_mode);
+
+            float suppress = (hide_val > 0.5)
+                ? smoothstep(0.0, suppress_width, abs(s))
+                : 1.0;
+            float3 cw = cw_base * suppress;
+            float total_cw = cw.r + cw.g + cw.b;
+
+            float3 straight_srgb = (smp_col.a > 1e-6)
+                ? (smp_col.rgb / smp_col.a)
+                : float3(0.0, 0.0, 0.0);
+
+            float max_ch = max(straight_srgb.r, max(straight_srgb.g, straight_srgb.b));
+            float black_alpha = max(1.0 - max_ch, 0.0) * smp_col.a;
+            sum_black_a += black_alpha * total_cw;
+            sum_total_w += total_cw;
+
+            float3 alpha_cw = smp_col.a * cw;
+            sum_alpha_ch += alpha_cw;
+            sum_w        += cw;
+
+            if (smp_col.a > 1e-6) {
+                sum_space += perc_forward(saturate(straight_srgb), color_space) * alpha_cw;
+            }
+        }
+
+        float fallback_a = (hide_val > 0.5) ? 0.0 : orig.a;
+        float3 channel_a = saturate(float3(
+            (sum_w.r > 1e-7) ? (sum_alpha_ch.r / sum_w.r) : fallback_a,
+            (sum_w.g > 1e-7) ? (sum_alpha_ch.g / sum_w.g) : fallback_a,
+            (sum_w.b > 1e-7) ? (sum_alpha_ch.b / sum_w.b) : fallback_a
+        ));
+
+        float3 safe_base_srgb = (hide_val < 0.5 && orig.a > 1e-6)
+            ? saturate(orig.rgb / orig.a)
+            : float3(0.5, 0.5, 0.5);
+        float3 fallback_space = perc_forward(safe_base_srgb, color_space);
+
+        float3 transformed_color = float3(
+            (sum_alpha_ch.r > 1e-7) ? (sum_space.r / sum_alpha_ch.r) : fallback_space.r,
+            (sum_alpha_ch.g > 1e-7) ? (sum_space.g / sum_alpha_ch.g) : fallback_space.g,
+            (sum_alpha_ch.b > 1e-7) ? (sum_space.b / sum_alpha_ch.b) : fallback_space.b
+        );
+
+        float3 restored_srgb = saturate(perc_inverse(transformed_color, color_space));
+        float3 out_premult = restored_srgb * channel_a;
+        float avg_black_a = (sum_total_w > 1e-7) ? (sum_black_a / sum_total_w) : 0.0;
+        float max_rgb = max(out_premult.r, max(out_premult.g, out_premult.b));
+        float out_alpha = saturate(max(max_rgb, avg_black_a));
+        float4 final_color = float4(out_premult, out_alpha);
+
+        float mix_factor = clamp(param_mode.w * 0.01, 0.0, 1.0);
+        out_col = (mix_factor <= 0.0) ? final_color : lerp(final_color, orig, mix_factor);
+    }
+
+    return out_col;
+}
+]]
+
+--[[pixelshader@omni_ca_ext:
+cbuffer Params : register(b0) {
+    float4 param_geom;         // x: amount, y: cos_a, z: sin_a, w: quality
+    float4 param_mode;         // x: mode, y: color_order, z: hide_orig, w: mix_rate
+    float4 param_center;       // xy: center_px, z: bias, w: falloff
+    float4 param_res;          // xy: resolution, zw: inverse resolution
+    float4 param_extra;        // x: radius, y: radial_rad, z: scale, w: scale_mode
+    float4 param_shape;        // x: falloff_mode, y: color_space, zw: orig_res
+    float4 param_fx;           // x: edge_mask, y: edge_thresh, z: jitter, w: sampler_mode
+    float4 orig_uv_rect;       // xy: uv_min, zw: uv_max
+    float4 sample_weights[64]; // xyz: cw_base (r,g,b), w: t (0.0..1.0)
+};
+
+Texture2D tex : register(t0);
+Texture2D<float> rand_tex : register(t1);
+SamplerState smp : register(s0);
+
+static const float PI = 3.14159265358979323846;
+static const float TWO_PI = 6.28318530717958647692;
+
+float wrap01(float value)
+{
+    return value - floor(value);
+}
+
+float3 wrap01(float3 value)
+{
+    return value - floor(value);
+}
+
+float cube(float value)
+{
+    return value * value * value;
+}
+
+float safe_asinh(float value)
+{
+    float magnitude = abs(value);
+    return sign(value) * log(magnitude + sqrt(magnitude * magnitude + 1.0));
+}
+
+float safe_sinh(float value)
+{
+    value = clamp(value, -12.0, 12.0);
+    return 0.5 * (exp(value) - exp(-value));
+}
+
+float safe_tanh(float value)
+{
+    float e = exp(-2.0 * min(abs(value), 20.0));
+    return sign(value) * (1.0 - e) / (1.0 + e);
+}
+
+float2 rotate2(float2 value, float angle)
+{
+    float sine, cosine;
+    sincos(angle, sine, cosine);
+    return float2(cosine * value.x - sine * value.y, sine * value.x + cosine * value.y);
+}
+
+float3 rgb_to_opponent(float3 color)
+{
+    float l = (color.r + color.g + color.b) / 3.0;
+    float a = color.r - color.g;
+    float b = (color.r + color.g) * 0.5 - color.b;
+    return float3(l, a, b);
+}
+
+float3 opponent_to_rgb(float l, float a, float b)
+{
+    return float3(
+        l + b / 3.0 + a * 0.5,
+        l + b / 3.0 - a * 0.5,
+        l - 2.0 * b / 3.0);
+}
+
+// 1: RSS-1 — Reversible Sine Shear
+float3 rss_forward(float3 color)
+{
+    float3 lab = rgb_to_opponent(color);
+    float x = lab.y + 0.35 * sin(TWO_PI * lab.x);
+    float y = lab.z + 0.45 * sin(PI * x);
+    float z = lab.x + 0.18 * sin(TWO_PI * y);
+    return float3(x, y, z);
+}
+
+float3 rss_inverse(float3 value)
+{
+    float l = value.z - 0.18 * sin(TWO_PI * value.y);
+    float b = value.y - 0.45 * sin(PI * value.x);
+    float a = value.x - 0.35 * sin(TWO_PI * l);
+    return opponent_to_rgb(l, a, b);
+}
+
+// 2: FSS-1 — Golden Shear
+float3 fss_forward(float3 color)
+{
+    const float golden = 1.618033988749895;
+    const float golden2 = 2.618033988749895;
+    float3 q = color - 0.5;
+    float x = q.x + golden * q.y;
+    float y = q.y + golden2 * q.z;
+    float z = q.z + x / golden;
+    return float3(x, y, z);
+}
+
+float3 fss_inverse(float3 value)
+{
+    const float golden = 1.618033988749895;
+    const float golden2 = 2.618033988749895;
+    float z = value.z - value.x / golden;
+    float y = value.y - golden2 * z;
+    float x = value.x - golden * y;
+    return float3(x, y, z) + 0.5;
+}
+
+// 3: CSL-1 — Complex Spiral
+float3 csl_forward(float3 color)
+{
+    float3 lab = rgb_to_opponent(color);
+    float rho = length(lab.yz);
+    float phase = atan2(lab.z, lab.y);
+    float radius = safe_asinh(2.8 * rho) / 2.8;
+    float z = safe_asinh(2.2 * (lab.x - 0.5)) / 2.2;
+    float theta = phase + 3.4 * log(1.0 + 5.0 * rho * rho) + 1.7 * sin(TWO_PI * lab.x);
+    float s_th, c_th;
+    sincos(theta, s_th, c_th);
+    return float3(radius * c_th, radius * s_th, z);
+}
+
+float3 csl_inverse(float3 value)
+{
+    float radius = length(value.xy);
+    float rho = safe_sinh(2.8 * radius) / 2.8;
+    float l = 0.5 + safe_sinh(2.2 * value.z) / 2.2;
+    float phase = atan2(value.y, value.x)
+        - 3.4 * log(1.0 + 5.0 * rho * rho)
+        - 1.7 * sin(TWO_PI * l);
+    float s_ph, c_ph;
+    sincos(phase, s_ph, c_ph);
+    return opponent_to_rgb(l, rho * c_ph, rho * s_ph);
+}
+
+// 4: HCS-1 — Hyperbolic Cross
+float3 hcs_forward(float3 color)
+{
+    float3 q = color - 0.5;
+    float3 y = float3(
+        1.15 * q.x - 0.65 * q.y + 0.20 * q.z,
+        -0.20 * q.x + 1.30 * q.y - 0.70 * q.z,
+        0.75 * q.x + 0.15 * q.y - 0.55 * q.z);
+    return float3(
+        safe_asinh(2.6 * y.x) / 2.6,
+        safe_asinh(2.6 * y.y) / 2.6,
+        safe_asinh(2.6 * y.z) / 2.6);
+}
+
+float3 hcs_inverse(float3 value)
+{
+    float3 y = float3(
+        safe_sinh(2.6 * value.x) / 2.6,
+        safe_sinh(2.6 * value.y) / 2.6,
+        safe_sinh(2.6 * value.z) / 2.6);
+    float3 q = float3(
+        1.2455334354 * y.x + 0.6687085248 * y.y - 0.3981623277 * y.z,
+        1.2965798877 * y.x + 1.5977539561 * y.y - 1.5620214395 * y.z,
+        2.0520673813 * y.x + 1.3476263400 * y.y - 2.7871362940 * y.z);
+    return q + 0.5;
+}
+
+// 5: PHS-1 — Prime Harmonic
+float3 phs_forward(float3 color)
+{
+    float3 lab = rgb_to_opponent(color);
+    float w = lab.x - 0.5;
+    float x = lab.y + 0.30 * sin(4.0 * PI * lab.z) + 0.15 * sin(10.0 * PI * w);
+    float y = lab.z + 0.36 * sin(6.0 * PI * x);
+    float z = w + 0.24 * sin(10.0 * PI * y);
+    return float3(x, y, z);
+}
+
+float3 phs_inverse(float3 value)
+{
+    float w = value.z - 0.24 * sin(10.0 * PI * value.y);
+    float b = value.y - 0.36 * sin(6.0 * PI * value.x);
+    float a = value.x - 0.30 * sin(4.0 * PI * b) - 0.15 * sin(10.0 * PI * w);
+    return opponent_to_rgb(w + 0.5, a, b);
+}
+
+// 6: CSM-1 — Chirikov Standard Map
+float3 csm_forward(float3 color)
+{
+    float3 safe_col = clamp(color, 0.0, 0.99999);
+    float x = safe_col.r;
+    float p = safe_col.g;
+    float z = safe_col.b;
+    float p1 = wrap01(p + (5.8 / TWO_PI) * sin(TWO_PI * x));
+    float x1 = wrap01(x + p1);
+    float z1 = wrap01(z + 0.37 * sin(TWO_PI * x1) - 0.29 * sin(TWO_PI * p1));
+    return float3(x1, p1, z1);
+}
+
+float3 csm_inverse(float3 value)
+{
+    float x1 = wrap01(value.x);
+    float p1 = wrap01(value.y);
+    float z1 = wrap01(value.z);
+    float x = wrap01(x1 - p1);
+    float p = wrap01(p1 - (5.8 / TWO_PI) * sin(TWO_PI * x));
+    float z = wrap01(z1 - 0.37 * sin(TWO_PI * x1) + 0.29 * sin(TWO_PI * p1));
+    return float3(x, p, z);
+}
+
+// 7: KSM-1 — Kicked Standard
+float3 ksm_forward(float3 color)
+{
+    float3 safe_col = clamp(color, 0.0, 0.99999);
+    float x = safe_col.r;
+    float p = safe_col.g;
+    float z = safe_col.b;
+    float p1 = wrap01(p + (8.8 / TWO_PI) * sin(TWO_PI * x));
+    float x1 = wrap01(x + p1);
+    float z1 = wrap01(z + 0.42 * sin(TWO_PI * x1) - 0.34 * sin(TWO_PI * (x1 + p1)));
+    return float3(x1, p1, z1);
+}
+
+float3 ksm_inverse(float3 value)
+{
+    float x1 = wrap01(value.x);
+    float p1 = wrap01(value.y);
+    float z1 = wrap01(value.z);
+    float x = wrap01(x1 - p1);
+    float p = wrap01(p1 - (8.8 / TWO_PI) * sin(TWO_PI * x));
+    float z = wrap01(z1 - 0.42 * sin(TWO_PI * x1) + 0.34 * sin(TWO_PI * (x1 + p1)));
+    return float3(x, p, z);
+}
+
+// 8: CFE-1 — Continued-Fraction Natural Extension
+float3 cfe_forward(float3 color)
+{
+    const float epsilon = 0.001;
+    float3 squeezed = epsilon + (1.0 - 2.0 * epsilon) * saturate(color);
+    float n = floor(1.0 / squeezed.x);
+    float x = 1.0 / squeezed.x - n;
+    float y = 1.0 / (n + squeezed.y);
+    float z = wrap01(squeezed.z + 0.23 * sin(TWO_PI * x) + 0.17 * sin(TWO_PI * y));
+    return float3(x, y, z);
+}
+
+float3 cfe_inverse(float3 value)
+{
+    const float epsilon = 0.001;
+    float y_coord = max(value.y, 1e-5);
+    float n = clamp(floor(1.0 / y_coord), 1.0, 1000.0);
+    float x = 1.0 / max(n + value.x, 1e-5);
+    float y = 1.0 / y_coord - n;
+    float z = wrap01(value.z - 0.23 * sin(TWO_PI * value.x) - 0.17 * sin(TWO_PI * value.y));
+    return (float3(x, y, z) - epsilon) / (1.0 - 2.0 * epsilon);
+}
+
+// 9: ANO-1 — Anosov Torus
+float3 ano_forward(float3 color)
+{
+    float3 x = clamp(color, 0.0, 0.99999);
+    return wrap01(float3(
+        2.0 * x.x + x.y + x.z,
+        x.x + x.y + x.z,
+        x.x + x.y));
+}
+
+float3 ano_inverse(float3 value)
+{
+    float3 y = wrap01(value);
+    return wrap01(float3(
+        y.x - y.y,
+        -y.x + y.y + y.z,
+        y.y - y.z));
+}
+
+// 10: CAT-2 — Optical Catastrophe
+float3 cat_forward(float3 color)
+{
+    float3 q = color - 0.5;
+    float x = q.x + 0.70 * cube(q.y) + 0.18 * sin(6.0 * PI * q.y);
+    float y = q.y + 0.80 * cube(q.z) + 0.24 * sin(4.0 * PI * x);
+    float z = q.z + 0.75 * cube(x) - 0.28 * y + 0.12 * sin(TWO_PI * x);
+    return float3(x, y, z);
+}
+
+float3 cat_inverse(float3 value)
+{
+    float z = value.z - 0.75 * cube(value.x) + 0.28 * value.y - 0.12 * sin(TWO_PI * value.x);
+    float y = value.y - 0.80 * cube(z) - 0.24 * sin(4.0 * PI * value.x);
+    float x = value.x - 0.70 * cube(y) - 0.18 * sin(6.0 * PI * y);
+    return float3(x, y, z) + 0.5;
+}
+
+// 11: BRD-2 — Braid Catastrophe
+float3 brd_forward(float3 color)
+{
+    float3 q = color - 0.5;
+    float a = 3.6 * sin(TWO_PI * q.z) + 0.9 * sin(6.0 * PI * q.z);
+    float2 xy1 = rotate2(q.xy, a);
+    float b = 3.2 * sin(TWO_PI * xy1.x) - 0.8 * cos(4.0 * PI * xy1.x);
+    float2 yz2 = rotate2(float2(xy1.y, q.z), b);
+    float c = 3.8 * sin(TWO_PI * yz2.x) + 1.1 * sin(4.0 * PI * yz2.x);
+    float2 zx3 = rotate2(float2(yz2.y, xy1.x), c);
+    return float3(zx3.y, yz2.x, zx3.x);
+}
+
+float3 brd_inverse(float3 value)
+{
+    float c = 3.8 * sin(TWO_PI * value.y) + 1.1 * sin(4.0 * PI * value.y);
+    float2 zx2 = rotate2(float2(value.z, value.x), -c);
+    float z2 = zx2.x;
+    float x1 = zx2.y;
+    float b = 3.2 * sin(TWO_PI * x1) - 0.8 * cos(4.0 * PI * x1);
+    float2 yz1 = rotate2(float2(value.y, z2), -b);
+    float y1 = yz1.x;
+    float z = yz1.y;
+    float a = 3.6 * sin(TWO_PI * z) + 0.9 * sin(6.0 * PI * z);
+    float2 xy = rotate2(float2(x1, y1), -a);
+    return float3(xy, z) + 0.5;
+}
+
+// 12: TOR-2 — Integer Torus
+float3 tor_forward(float3 color)
+{
+    float3 x = clamp(color, 0.0, 0.99999);
+    return wrap01(float3(
+        x.x + x.y + x.z,
+        x.x + 2.0 * x.y + x.z,
+        x.x + x.y + 2.0 * x.z));
+}
+
+float3 tor_inverse(float3 value)
+{
+    float3 y = wrap01(value);
+    return wrap01(float3(
+        3.0 * y.x - y.y - y.z,
+        -y.x + y.y,
+        -y.x + y.z));
+}
+
+// 13: STD-2 — Double Standard
+float3 std_forward(float3 color)
+{
+    float3 safe_col = clamp(color, 0.0, 0.99999);
+    float x = safe_col.r;
+    float p = safe_col.g;
+    float z = safe_col.b;
+    float p1 = wrap01(p + (7.6 / TWO_PI) * sin(TWO_PI * x));
+    float x1 = wrap01(x + p1);
+    float z1 = wrap01(z + 0.30 * sin(TWO_PI * x1) - 0.27 * sin(TWO_PI * p1));
+    return float3(x1, p1, z1);
+}
+
+float3 std_inverse(float3 value)
+{
+    float x1 = wrap01(value.x);
+    float p1 = wrap01(value.y);
+    float z1 = wrap01(value.z);
+    float x = wrap01(x1 - p1);
+    float p = wrap01(p1 - (7.6 / TWO_PI) * sin(TWO_PI * x));
+    float z = wrap01(z1 - 0.30 * sin(TWO_PI * x1) + 0.27 * sin(TWO_PI * p1));
+    return float3(x, p, z);
+}
+
+// 14: QRO-2 — Quaternion Ribbon
+float3 qro_rotate(float3 q, float angle)
+{
+    const float inv_sqrt3 = 0.5773502691896258;
+    float3 axis = float3(inv_sqrt3, inv_sqrt3, inv_sqrt3);
+    float sine, cosine;
+    sincos(angle, sine, cosine);
+    return q * cosine + cross(axis, q) * sine + axis * dot(axis, q) * (1.0 - cosine);
+}
+
+float qro_angle(float3 q)
+{
+    const float inv_sqrt3 = 0.5773502691896258;
+    float rho = length(q);
+    float proj = dot(float3(inv_sqrt3, inv_sqrt3, inv_sqrt3), q);
+    return 4.2 * safe_tanh(2.0 * rho) + 2.4 * sin(4.0 * proj);
+}
+
+float3 qro_forward(float3 color)
+{
+    float3 q = color - 0.5;
+    return qro_rotate(q, qro_angle(q));
+}
+
+float3 qro_inverse(float3 value)
+{
+    return qro_rotate(value, -qro_angle(value)) + 0.5;
+}
+
+// 15: HBP-2 — Hyperbolic Prism
+float3 hbp_basis_forward(float3 q)
+{
+    const float inv_sqrt3 = 0.5773502691896258;
+    const float inv_sqrt2 = 0.7071067811865475;
+    const float inv_sqrt6 = 0.4082482904638630;
+    return float3(
+        (q.x + q.y + q.z) * inv_sqrt3,
+        (q.x - q.z) * inv_sqrt2,
+        (q.x - 2.0 * q.y + q.z) * inv_sqrt6);
+}
+
+float3 hbp_basis_inverse(float3 value)
+{
+    const float inv_sqrt3 = 0.5773502691896258;
+    const float inv_sqrt2 = 0.7071067811865475;
+    const float inv_sqrt6 = 0.4082482904638630;
+    return float3(
+        value.x * inv_sqrt3 + value.y * inv_sqrt2 + value.z * inv_sqrt6,
+        value.x * inv_sqrt3 - 2.0 * value.z * inv_sqrt6,
+        value.x * inv_sqrt3 - value.y * inv_sqrt2 + value.z * inv_sqrt6);
+}
+
+float3 hbp_forward(float3 color)
+{
+    float3 q = hbp_basis_forward(color - 0.5);
+    float x = safe_asinh(1.6 * q.x) / 1.6;
+    float y0 = q.y + 0.32 * sin(PI * x);
+    float y = safe_asinh(2.1 * y0) / 2.1;
+    float z0 = q.z - 0.28 * cos(PI * y) + 0.14 * sin(PI * x);
+    float z = safe_asinh(1.8 * z0) / 1.8;
+    return float3(x, y, z);
+}
+
+float3 hbp_inverse(float3 value)
+{
+    float z0 = safe_sinh(1.8 * value.z) / 1.8;
+    float z = z0 + 0.28 * cos(PI * value.y) - 0.14 * sin(PI * value.x);
+    float y0 = safe_sinh(2.1 * value.y) / 2.1;
+    float y = y0 - 0.32 * sin(PI * value.x);
+    float x = safe_sinh(1.6 * value.x) / 1.6;
+    return hbp_basis_inverse(float3(x, y, z)) + 0.5;
+}
+
+// 23: ACM-1 — 3D Arnold Cat Map Torus
+float3 acm_forward(float3 color)
+{
+    float3 x = clamp(color, 0.0, 0.99999);
+    return wrap01(float3(
+        x.x + x.y + x.z,
+        x.x + 2.0 * x.y + 2.0 * x.z,
+        x.x + 2.0 * x.y + 3.0 * x.z));
+}
+
+float3 acm_inverse(float3 value)
+{
+    float3 y = wrap01(value);
+    return wrap01(float3(
+        2.0 * y.x - y.y,
+        -y.x + 2.0 * y.y - y.z,
+        -y.y + y.z));
+}
+
+// 24: HEN-2 — Hénon 3D Shear
+float3 hen_forward(float3 color)
+{
+    float3 q = color - 0.5;
+    float x = q.x + 0.65 * (q.y * q.y - 0.08) + 0.25 * q.z;
+    float y = q.y + 0.75 * (x * x - 0.08) - 0.20 * q.z;
+    float z = q.z + 0.55 * (y * y - 0.08) + 0.30 * sin(TWO_PI * x);
+    return float3(x, y, z);
+}
+
+float3 hen_inverse(float3 value)
+{
+    float z = value.z - 0.55 * (value.y * value.y - 0.08) - 0.30 * sin(TWO_PI * value.x);
+    float y = value.y - 0.75 * (value.x * value.x - 0.08) + 0.20 * z;
+    float x = value.x - 0.65 * (y * y - 0.08) - 0.25 * z;
+    return float3(x, y, z) + 0.5;
+}
+
+// 25: SPH-2 — Spherical Opponent Twist
+float3 sph_forward(float3 color)
+{
+    float3 res = float3(0.0, 0.0, 0.0);
+    float3 lab = rgb_to_opponent(color);
+    float3 v = float3(lab.y, lab.z, lab.x - 0.5);
+    float r = length(v);
+    if (r > 1e-6) {
+        float rw = safe_asinh(2.5 * r) / 2.5;
+        float2 xy = rotate2(v.xy, 3.2 * r);
+        float2 xz = rotate2(float2(xy.x, v.z), 2.4 * r);
+        float3 v2 = float3(xz.x, xy.y, xz.y);
+        res = v2 * (rw / r);
+    }
+    return res;
+}
+
+float3 sph_inverse(float3 value)
+{
+    float3 res = float3(0.5, 0.5, 0.5);
+    float rw = length(value);
+    if (rw > 1e-6) {
+        float r = safe_sinh(2.5 * rw) / 2.5;
+        float3 v2 = value * (r / rw);
+        float2 xz = rotate2(float2(v2.x, v2.z), -2.4 * r);
+        float2 xy = rotate2(float2(xz.x, v2.y), -3.2 * r);
+        res = opponent_to_rgb(xz.y + 0.5, xy.x, xy.y);
+    }
+    return res;
+}
+
+// 26: LCM-1 — Logistic Coupled Torus
+float3 lcm_forward(float3 color)
+{
+    float3 x = clamp(color, 0.0, 0.99999);
+    float u = wrap01(x.x + 0.35 * sin(TWO_PI * x.y) + 0.25 * cos(TWO_PI * x.z));
+    float v = wrap01(x.y + 0.35 * sin(TWO_PI * u) + 0.25 * sin(TWO_PI * x.z));
+    float w = wrap01(x.z + 0.35 * cos(TWO_PI * u) + 0.25 * sin(TWO_PI * v));
+    return float3(u, v, w);
+}
+
+float3 lcm_inverse(float3 value)
+{
+    float u = wrap01(value.x);
+    float v = wrap01(value.y);
+    float w = wrap01(value.z);
+    float z = wrap01(w - 0.35 * cos(TWO_PI * u) - 0.25 * sin(TWO_PI * v));
+    float y = wrap01(v - 0.35 * sin(TWO_PI * u) - 0.25 * sin(TWO_PI * z));
+    float x = wrap01(u - 0.35 * sin(TWO_PI * y) - 0.25 * cos(TWO_PI * z));
+    return float3(x, y, z);
+}
+
+// 27: VTX-2 — 3-Axis Vortex RGB
+float3 vtx_forward(float3 color)
+{
+    float3 q = color - 0.5;
+    q.xy = rotate2(q.xy, 2.8 * length(q.xy));
+    q.yz = rotate2(q.yz, 2.8 * length(q.yz));
+    q.zx = rotate2(q.zx, 2.8 * length(q.zx));
+    return q;
+}
+
+float3 vtx_inverse(float3 value)
+{
+    float3 q = value;
+    q.zx = rotate2(q.zx, -2.8 * length(q.zx));
+    q.yz = rotate2(q.yz, -2.8 * length(q.yz));
+    q.xy = rotate2(q.xy, -2.8 * length(q.xy));
+    return q + 0.5;
+}
+
+bool is_torus_space(int color_space)
+{
+    return (color_space == 6 || color_space == 7 || color_space == 9
+         || color_space == 12 || color_space == 13 || color_space == 23 || color_space == 26);
+}
+
+float3 color_forward(float3 color, int color_space)
+{
+    float3 res = color;
+    [branch]
+    switch (color_space) {
+        case 1:  res = rss_forward(color); break;
+        case 2:  res = fss_forward(color); break;
+        case 3:  res = csl_forward(color); break;
+        case 4:  res = hcs_forward(color); break;
+        case 5:  res = phs_forward(color); break;
+        case 6:  res = csm_forward(color); break;
+        case 7:  res = ksm_forward(color); break;
+        case 8:  res = cfe_forward(color); break;
+        case 9:  res = ano_forward(color); break;
+        case 10: res = cat_forward(color); break;
+        case 11: res = brd_forward(color); break;
+        case 12: res = tor_forward(color); break;
+        case 13: res = std_forward(color); break;
+        case 14: res = qro_forward(color); break;
+        case 15: res = hbp_forward(color); break;
+        case 23: res = acm_forward(color); break;
+        case 24: res = hen_forward(color); break;
+        case 25: res = sph_forward(color); break;
+        case 26: res = lcm_forward(color); break;
+        case 27: res = vtx_forward(color); break;
+        default: res = color; break;
+    }
+    return res;
+}
+
+float3 color_inverse(float3 value, int color_space)
+{
+    float3 res = value;
+    [branch]
+    switch (color_space) {
+        case 1:  res = rss_inverse(value); break;
+        case 2:  res = fss_inverse(value); break;
+        case 3:  res = csl_inverse(value); break;
+        case 4:  res = hcs_inverse(value); break;
+        case 5:  res = phs_inverse(value); break;
+        case 6:  res = csm_inverse(value); break;
+        case 7:  res = ksm_inverse(value); break;
+        case 8:  res = cfe_inverse(value); break;
+        case 9:  res = ano_inverse(value); break;
+        case 10: res = cat_inverse(value); break;
+        case 11: res = brd_inverse(value); break;
+        case 12: res = tor_inverse(value); break;
+        case 13: res = std_inverse(value); break;
+        case 14: res = qro_inverse(value); break;
+        case 15: res = hbp_inverse(value); break;
+        case 23: res = acm_inverse(value); break;
+        case 24: res = hen_inverse(value); break;
+        case 25: res = sph_inverse(value); break;
+        case 26: res = lcm_inverse(value); break;
+        case 27: res = vtx_inverse(value); break;
+        default: res = value; break;
+    }
+    return res;
+}
+
+float3 eval_color_weight(int order, float t)
+{
+    float3 res = float3(0.0, 0.0, 0.0);
+    if (order >= 6) {
+        float u = (order == 7) ? (1.0 - t) : t;
+        float r_spec = exp(-18.0 * (u - 0.06) * (u - 0.06))
+                     + 0.45 * exp(-28.0 * (u - 0.26) * (u - 0.26))
+                     + 0.35 * exp(-35.0 * (u - 0.96) * (u - 0.96));
+        float g_spec = exp(-16.0 * (u - 0.44) * (u - 0.44))
+                     + 0.40 * exp(-28.0 * (u - 0.26) * (u - 0.26));
+        float b_spec = exp(-15.0 * (u - 0.78) * (u - 0.78))
+                     + 0.30 * exp(-35.0 * (u - 0.96) * (u - 0.96));
+        res = float3(r_spec, g_spec, b_spec);
+    } else {
+        float d1 = (t - 1.0) * 4.0;
+        float d2 = (t - 0.5) * 4.0;
+        float d3 = t * 4.0;
+        float w1 = exp(-0.5 * d1 * d1);
+        float w2 = exp(-0.5 * d2 * d2);
+        float w3 = exp(-0.5 * d3 * d3);
+
+        if (order == 1) {
+            res = float3(w3, w1, w2);
+        } else if (order == 2) {
+            res = float3(w2, w3, w1);
+        } else if (order == 3) {
+            res = float3(w1, w3, w2);
+        } else if (order == 4) {
+            res = float3(w2, w1, w3);
+        } else if (order == 5) {
+            res = float3(w3, w2, w1);
+        } else {
+            res = float3(w1, w2, w3);
+        }
+    }
+    return res;
+}
+
+float get_falloff(float distance_px, float radius_px, float power, int mode)
+{
+    float res = 1.0;
+    float normalized = max(distance_px / max(radius_px, 0.0001), 0.0);
+    power = max(power, 0.0);
+    if (mode == 1) {
+        power = max(power, 3.0);
+    } else if (mode == 2) {
+        power = max(power, 4.0);
+    } else if (mode == 3) {
+        power = max(power, 6.0);
+    }
+
+    if (mode == 4) {
+        power = max(power, 2.0);
+        float numerator = exp2(min(normalized * power, 64.0)) - 1.0;
+        float denominator = max(exp2(power) - 1.0, 0.0001);
+        res = min(numerator / denominator, 1000000.0);
+    } else if (power > 0.0001) {
+        res = min(pow(max(normalized, 1e-6), power), 1000000.0);
+    }
+    return res;
+}
+
+float4 sample_with_boundary(float2 sample_uv, int s_mode)
+{
+    float4 res = float4(0.0, 0.0, 0.0, 0.0);
+    float2 rect_min = orig_uv_rect.xy;
+    float2 rect_size = max(orig_uv_rect.zw - rect_min, 1e-6);
+    float2 local_uv = (sample_uv - rect_min) / rect_size;
+
+    bool in_bounds = true;
+    if (s_mode == 1) {
+        if (local_uv.x < 0.0 || local_uv.x > 1.0 || local_uv.y < 0.0 || local_uv.y > 1.0) {
+            in_bounds = false;
+        }
+    } else if (s_mode == 2) {
+        float2 m = frac(local_uv * 0.5) * 2.0;
+        local_uv = 1.0 - abs(m - 1.0);
+    } else if (s_mode == 3) {
+        local_uv = frac(local_uv);
+    } else {
+        float2 half_texel = 0.5 * param_res.zw / rect_size;
+        local_uv = clamp(local_uv, half_texel, 1.0 - half_texel);
+    }
+
+    if (in_bounds) {
+        float2 tex_uv = rect_min + local_uv * rect_size;
+        float4 c = tex.SampleLevel(smp, tex_uv, 0.0);
+        if (c.a > 1e-6) {
+            res = float4(max(c.rgb, 0.0), saturate(c.a));
+        }
+    }
+    return res;
+}
+
+float calc_luma(float4 premul_col)
+{
+    return dot(premul_col.rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+float4 omni_ca_ext(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float4 orig = tex.SampleLevel(smp, uv, 0.0);
+    orig = (orig.a > 1e-6) ? float4(max(orig.rgb, 0.0), saturate(orig.a)) : float4(0.0, 0.0, 0.0, 0.0);
+    float4 out_col = orig;
+
+    int q = (int)round(param_geom.w);
+    int order = (int)round(param_mode.y);
+    float amount_val = param_geom.x;
+    float mode_val = param_mode.x;
+    float hide_val = param_mode.z;
+
+    float2 res = param_res.xy;
+    float2 inv_res = param_res.zw;
+    float2 center_px = param_center.xy;
+    float bias_val = clamp(param_center.z, -1.0, 1.0);
+    float falloff_power = max(param_center.w, 0.0);
+    float radius_scale = max(param_extra.x, 0.01);
+    float radial_amount = param_extra.y;
+    float scale_amount = param_extra.z;
+    int scale_mode = (int)round(param_extra.w);
+    int falloff_mode = (int)round(param_shape.x);
+    int color_space = (int)round(param_shape.y);
+    float edge_mask_rate = clamp(param_fx.x * 0.01, 0.0, 1.0);
+    float edge_thresh_val = clamp(param_fx.y * 0.01, 0.0, 1.0);
+    float jitter_rate = clamp(param_fx.z * 0.01, 0.0, 1.0);
+    int s_mode = (int)round(param_fx.w);
+
+    float2 p_px = uv * res;
+    float2 d_px = p_px - center_px;
+
+    float step_factor = (q > 1) ? (1.0 / float(q - 1)) : 0.0;
+    float2 orig_res = (param_shape.z > 0.0) ? param_shape.zw : res;
+    float2 half_size = max(orig_res * 0.5, 1e-5);
+    float normalized_radius = length(d_px / half_size) / max(radius_scale, 0.0001);
+    float falloff = get_falloff(normalized_radius, 1.0, falloff_power, falloff_mode);
+
+    bool base_no_shift = (abs(amount_val) * falloff <= 1e-5)
+                      && (abs(radial_amount) * falloff <= 1e-6)
+                      && (abs(scale_amount) * falloff <= 1e-6);
+
+    if (!base_no_shift || hide_val >= 0.5) {
+        [branch]
+        if (edge_mask_rate > 0.0001 && !base_no_shift) {
+            float2 uv_min = orig_uv_rect.xy + inv_res * 0.5;
+            float2 uv_max = orig_uv_rect.zw - inv_res * 0.5;
+            float lum_l = calc_luma(tex.SampleLevel(smp, clamp(uv - float2(inv_res.x, 0.0), uv_min, uv_max), 0.0));
+            float lum_r = calc_luma(tex.SampleLevel(smp, clamp(uv + float2(inv_res.x, 0.0), uv_min, uv_max), 0.0));
+            float lum_u = calc_luma(tex.SampleLevel(smp, clamp(uv - float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
+            float lum_d = calc_luma(tex.SampleLevel(smp, clamp(uv + float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
+            float grad = length(float2(lum_r - lum_l, lum_d - lum_u));
+            float edge_factor = smoothstep(edge_thresh_val * 0.25, max(edge_thresh_val, 0.001), grad);
+            falloff *= lerp(1.0, edge_factor, edge_mask_rate);
+        }
+
+        float base_rand = 0.0;
+        bool use_jitter = (jitter_rate > 0.0001 && q > 1);
+        [branch]
+        if (use_jitter) {
+            int2 rand_coord = int2(pos.xy) & 255;
+            base_rand = rand_tex.Load(int3(rand_coord, 0));
+        }
+
+        float s_min = -1.0 + max(bias_val, 0.0);
+        float s_max = 1.0 + min(bias_val, 0.0);
+        float s_span = s_max - s_min;
+
+        bool has_radial = abs(radial_amount) > 0.0001;
+        bool has_scale = abs(scale_amount) > 0.0001;
+        bool torus_mode = is_torus_space(color_space);
+        float2 center_uv = center_px * inv_res;
+        float2 dir = float2(param_geom.y, param_geom.z);
+
+        float3 sum_a_or_cos = float3(0.0, 0.0, 0.0);
+        float3 sum_b_or_sin = float3(0.0, 0.0, 0.0);
+        float3 sum_alpha_ch = float3(0.0, 0.0, 0.0);
+        float3 sum_w        = float3(0.0, 0.0, 0.0);
+        float  sum_black_a  = 0.0;
+        float  sum_total_w  = 0.0;
+
+        float suppress_width = max(0.25, step_factor * 1.15);
+
+        [loop]
+        for (int i = 0; i < q; ++i) {
+            float4 sw = sample_weights[i];
+            float t = sw.w;
+            float3 cw_base = sw.xyz;
+
+            if (use_jitter) {
+                float j_offset = frac(base_rand + float(i) * 0.61803398875) - 0.5;
+                t = clamp(t + j_offset * step_factor * jitter_rate, 0.0, 1.0);
+                cw_base = eval_color_weight(order, t);
+            }
+
+            float s = s_min + t * s_span;
+            float2 sample_uv = uv;
+            float signed_amount = amount_val * s * falloff;
+
+            if (mode_val < 0.5) {
+                sample_uv = uv + (dir * signed_amount) * inv_res;
+            } else if (mode_val < 1.5) {
+                float scale_factor = max(1.0 + signed_amount * 0.001, 0.01);
+                sample_uv = center_uv + (d_px * scale_factor) * inv_res;
+            } else {
+                float rot_angle = signed_amount * 0.001;
+                float sin_r, cos_r;
+                sincos(rot_angle, sin_r, cos_r);
+                float2 rotated_d = float2(
+                    d_px.x * cos_r - d_px.y * sin_r,
+                    d_px.x * sin_r + d_px.y * cos_r
+                );
+                sample_uv = center_uv + rotated_d * inv_res;
+            }
+
+            if (has_radial) {
+                float radial_angle = radial_amount * s * falloff;
+                float radial_sin, radial_cos;
+                sincos(radial_angle, radial_sin, radial_cos);
+                float2 sample_d_px = (sample_uv - center_uv) * res;
+                float2 rot_sample_px = float2(
+                    sample_d_px.x * radial_cos - sample_d_px.y * radial_sin,
+                    sample_d_px.x * radial_sin + sample_d_px.y * radial_cos
+                );
+                sample_uv = center_uv + rot_sample_px * inv_res;
+            }
+
+            if (has_scale) {
+                float scale_delta = scale_amount * s * falloff;
+                float channel_scale = (scale_mode == 1)
+                    ? exp(clamp(scale_delta, -4.60517, 16.0))
+                    : max(1.0 + scale_delta, 0.01);
+                sample_uv = center_uv + (sample_uv - center_uv) * channel_scale;
+            }
+
+            float4 smp_col = sample_with_boundary(sample_uv, s_mode);
+
+            float suppress = (hide_val > 0.5)
+                ? smoothstep(0.0, suppress_width, abs(s))
+                : 1.0;
+            float3 cw = cw_base * suppress;
+            float total_cw = cw.r + cw.g + cw.b;
+
+            float3 straight_srgb = (smp_col.a > 1e-6)
+                ? (smp_col.rgb / smp_col.a)
+                : float3(0.0, 0.0, 0.0);
+
+            float max_ch = max(straight_srgb.r, max(straight_srgb.g, straight_srgb.b));
+            float black_alpha = max(1.0 - max_ch, 0.0) * smp_col.a;
+            sum_black_a += black_alpha * total_cw;
+            sum_total_w += total_cw;
+
+            float3 alpha_cw = smp_col.a * cw;
+            sum_alpha_ch += alpha_cw;
+            sum_w        += cw;
+
+            if (smp_col.a > 1e-6) {
+                float3 working_col = color_forward(saturate(straight_srgb), color_space);
+                if (torus_mode) {
+                    float3 c_vec, s_vec;
+                    sincos(TWO_PI * working_col, s_vec, c_vec);
+                    sum_a_or_cos += c_vec * alpha_cw;
+                    sum_b_or_sin += s_vec * alpha_cw;
+                } else {
+                    sum_a_or_cos += working_col * alpha_cw;
+                }
+            }
+        }
+
+        float fallback_a = (hide_val > 0.5) ? 0.0 : orig.a;
+        float3 channel_a = saturate(float3(
+            (sum_w.r > 1e-7) ? (sum_alpha_ch.r / sum_w.r) : fallback_a,
+            (sum_w.g > 1e-7) ? (sum_alpha_ch.g / sum_w.g) : fallback_a,
+            (sum_w.b > 1e-7) ? (sum_alpha_ch.b / sum_w.b) : fallback_a
+        ));
+
+        float3 safe_base_srgb = (hide_val < 0.5 && orig.a > 1e-6)
+            ? saturate(orig.rgb / orig.a)
+            : float3(0.5, 0.5, 0.5);
+        float3 fallback_space = color_forward(safe_base_srgb, color_space);
+
+        float3 transformed_color;
+        if (torus_mode) {
+            float3 mean_c = float3(
+                (sum_alpha_ch.r > 1e-7) ? (sum_a_or_cos.r / sum_alpha_ch.r) : 0.0,
+                (sum_alpha_ch.g > 1e-7) ? (sum_a_or_cos.g / sum_alpha_ch.g) : 0.0,
+                (sum_alpha_ch.b > 1e-7) ? (sum_a_or_cos.b / sum_alpha_ch.b) : 0.0
+            );
+            float3 mean_s = float3(
+                (sum_alpha_ch.r > 1e-7) ? (sum_b_or_sin.r / sum_alpha_ch.r) : 0.0,
+                (sum_alpha_ch.g > 1e-7) ? (sum_b_or_sin.g / sum_alpha_ch.g) : 0.0,
+                (sum_alpha_ch.b > 1e-7) ? (sum_b_or_sin.b / sum_alpha_ch.b) : 0.0
+            );
+            float3 mag = sqrt(mean_c * mean_c + mean_s * mean_s);
+            transformed_color = float3(
+                (sum_alpha_ch.r > 1e-7 && mag.r > 1e-6) ? wrap01(atan2(mean_s.r, mean_c.r) / TWO_PI) : fallback_space.r,
+                (sum_alpha_ch.g > 1e-7 && mag.g > 1e-6) ? wrap01(atan2(mean_s.g, mean_c.g) / TWO_PI) : fallback_space.g,
+                (sum_alpha_ch.b > 1e-7 && mag.b > 1e-6) ? wrap01(atan2(mean_s.b, mean_c.b) / TWO_PI) : fallback_space.b
+            );
+        } else {
+            transformed_color = float3(
+                (sum_alpha_ch.r > 1e-7) ? (sum_a_or_cos.r / sum_alpha_ch.r) : fallback_space.r,
+                (sum_alpha_ch.g > 1e-7) ? (sum_a_or_cos.g / sum_alpha_ch.g) : fallback_space.g,
+                (sum_alpha_ch.b > 1e-7) ? (sum_a_or_cos.b / sum_alpha_ch.b) : fallback_space.b
+            );
+        }
+
+        float3 restored_srgb = saturate(color_inverse(transformed_color, color_space));
+        float3 out_premult = restored_srgb * channel_a;
+        float avg_black_a = (sum_total_w > 1e-7) ? (sum_black_a / sum_total_w) : 0.0;
+        float max_rgb = max(out_premult.r, max(out_premult.g, out_premult.b));
+        float out_alpha = saturate(max(max_rgb, avg_black_a));
+        float4 final_color = float4(out_premult, out_alpha);
+
+        float mix_factor = clamp(param_mode.w * 0.01, 0.0, 1.0);
+        out_col = (mix_factor <= 0.0) ? final_color : lerp(final_color, orig, mix_factor);
+    }
+
+    return out_col;
+}
+]]
+
+local constants = {}
+for i = 1, 288 do
+    constants[i] = 0.0
+end
+
+if obj.w <= 0 or obj.h <= 0 then
+    return
+end
+
+obj.setanchor("center_x,center_y", 0, "line")
+
+local is_no_shift = (amount == 0 and radial_deg == 0 and scale == 0 and not hide_orig)
+if is_no_shift or mix_rate >= 100.0 then
+    return
+end
+
+do
+    local abs = math.abs
+    local max = math.max
+    local min = math.min
+    local ceil = math.ceil
+    local floor = math.floor
+    local rad = math.rad
+    local cos = math.cos
+    local sin = math.sin
+    local sqrt = math.sqrt
+    local exp = math.exp
+
+    local effect_mode = min(max(floor(mode + 0.5), 0), 2)
+    local q = min(max(floor(quality + 0.5), 3), 64)
+    if hide_orig and abs(bias) < 0.01 and (q % 2 == 1) then
+        q = min(q + 1, 64)
+    end
+    local c_order = min(max(floor(color_order + 0.5), 0), 7)
+
+    local raw_space = space_std
+    if space_group == 1 then
+        raw_space = space_nonlin
+    elseif space_group == 2 then
+        raw_space = space_torus
+    end
+    local c_space = min(max(floor(raw_space + 0.5), 0), 27)
+
+    local s_mode = min(max(floor(sampler_mode + 0.5), 0), 3)
+    local hide_orig_flag = hide_orig and 1.0 or 0.0
+    local clamped_mix = min(max(mix_rate, 0.0), 100.0)
+    local clamped_bias = min(max(bias, -1.0), 1.0)
+    local clamped_edge_mask = min(max(edge_mask, 0.0), 100.0)
+    local clamped_edge_thresh = min(max(edge_thresh, 0.0), 100.0)
+    local clamped_jitter = min(max(jitter, 0.0), 100.0)
+
+    local angle_rad = rad(angle)
+    local cos_a = cos(angle_rad)
+    local sin_a = sin(angle_rad)
+    local radial_rad = rad(radial_deg)
+
+    local orig_w = obj.w
+    local orig_h = obj.h
+    local is_filter = obj.getinfo("filter")
+    local ex_x = 0
+    local ex_y = 0
+
+    if not is_filter and auto_expand then
+        local hw = orig_w * 0.5
+        local hh = orig_h * 0.5
+        local inv_hw = 1.0 / max(hw, 1e-5)
+        local inv_hh = 1.0 / max(hh, 1e-5)
+        local safe_r_scale = max(radius, 0.01)
+
+        local function calc_falloff(norm_r, power, fmode)
+            power = max(power, 0.0)
+            if power <= 0.0001 then
+                return 1.0
+            end
+            if fmode == 1 then
+                power = max(power, 3.0)
+            elseif fmode == 2 then
+                power = max(power, 4.0)
+            elseif fmode == 3 then
+                power = max(power, 6.0)
+            elseif fmode == 4 then
+                power = max(power, 2.0)
+                local num = (2.0 ^ min(norm_r * power, 64.0)) - 1.0
+                local den = max((2.0 ^ power) - 1.0, 0.0001)
+                return min(num / den, 100.0)
+            end
+            return min(norm_r ^ power, 100.0)
+        end
+
+        local s_min = -1.0 + max(clamped_bias, 0.0)
+        local s_max = 1.0 + min(clamped_bias, 0.0)
+        local s_span = s_max - s_min
+        local max_ex_x = 0.0
+        local max_ex_y = 0.0
+
+        local function eval_perimeter_point(px, py)
+            local dx = px - center_x
+            local dy = py - center_y
+            local norm_r = sqrt((dx * inv_hw) ^ 2 + (dy * inv_hh) ^ 2) / safe_r_scale
+            local out_norm_r = norm_r
+            if abs(scale) > 0.0001 then
+                local min_ch = (scale_mode == 1)
+                    and exp(-abs(scale))
+                    or max(1.0 - abs(scale), 0.01)
+                out_norm_r = max(out_norm_r, norm_r / min_ch)
+            end
+            if effect_mode == 0 and abs(amount) > 0.0001 then
+                local shift_norm = sqrt((cos_a * amount * inv_hw) ^ 2 + (sin_a * amount * inv_hh) ^ 2) / safe_r_scale
+                out_norm_r = out_norm_r + shift_norm
+            elseif effect_mode == 1 and abs(amount) > 0.0001 then
+                local min_m1 = max(1.0 - abs(amount) * 0.001, 0.01)
+                out_norm_r = max(out_norm_r, norm_r / min_m1)
+            end
+            local fo = calc_falloff(out_norm_r, falloff, falloff_mode)
+
+            -- 回転途中（45度付近）の最大角はみ出しを捉えるため9点評価
+            for s_idx = 0, 8 do
+                local s = s_min + (s_idx * 0.125) * s_span
+                local vx = dx
+                local vy = dy
+
+                if abs(scale) > 0.0001 then
+                    local s_delta = scale * s * fo
+                    local ch_scale = (scale_mode == 1)
+                        and exp(min(max(s_delta, -4.60517), 16.0))
+                        or max(1.0 + s_delta, 0.01)
+                    local inv_scale = 1.0 / ch_scale
+                    vx = vx * inv_scale
+                    vy = vy * inv_scale
+                end
+
+                if abs(radial_rad) > 0.0001 then
+                    local r_ang = -radial_rad * s * fo
+                    local cr = cos(r_ang)
+                    local sr = sin(r_ang)
+                    local rx = vx * cr - vy * sr
+                    local ry = vx * sr + vy * cr
+                    vx = rx
+                    vy = ry
+                end
+
+                local signed_amt = amount * s * fo
+                if effect_mode == 0 then
+                    vx = vx - cos_a * signed_amt
+                    vy = vy - sin_a * signed_amt
+                elseif effect_mode == 1 then
+                    local m1_scale = max(1.0 + signed_amt * 0.001, 0.01)
+                    local inv_m1 = 1.0 / m1_scale
+                    vx = vx * inv_m1
+                    vy = vy * inv_m1
+                else
+                    local m2_ang = -signed_amt * 0.001
+                    local cm = cos(m2_ang)
+                    local sm = sin(m2_ang)
+                    local rx = vx * cm - vy * sm
+                    local ry = vx * sm + vy * cm
+                    vx = rx
+                    vy = ry
+                end
+
+                local out_x = center_x + vx
+                local out_y = center_y + vy
+                max_ex_x = max(max_ex_x, abs(out_x) - hw)
+                max_ex_y = max(max_ex_y, abs(out_y) - hh)
+            end
+        end
+
+        for step_idx = 0, 3 do
+            local frac = step_idx * 0.25
+            eval_perimeter_point(-hw + orig_w * frac, -hh)
+            eval_perimeter_point( hw,                 -hh + orig_h * frac)
+            eval_perimeter_point( hw - orig_w * frac,  hh)
+            eval_perimeter_point(-hw,                  hh - orig_h * frac)
+        end
+
+        ex_x = (max_ex_x > 0.0) and (ceil(max_ex_x) + 4) or 0
+        ex_y = (max_ex_y > 0.0) and (ceil(max_ex_y) + 4) or 0
+
+        local limit_x = 4000
+        local limit_y = 4000
+        local max_w, max_h = obj.getinfo("image_max")
+        if max_w and max_w > 0 and max_h and max_h > 0 then
+            limit_x = max(0, floor((max_w - orig_w) * 0.5))
+            limit_y = max(0, floor((max_h - orig_h) * 0.5))
+        end
+
+        ex_x = min(max(ex_x, 0), limit_x)
+        ex_y = min(max(ex_y, 0), limit_y)
+
+        if ex_x > 0 or ex_y > 0 then
+            obj.effect("領域拡張", "上", ex_y, "下", ex_y, "左", ex_x, "右", ex_x)
+        end
+    end
+
+    if obj.w <= 0 or obj.h <= 0 then
+        return
+    end
+
+    local width = max(1, floor(obj.w))
+    local height = max(1, floor(obj.h))
+    local center_px_x = width * 0.5 + center_x
+    local center_px_y = height * 0.5 + center_y
+
+    local uv_min_x = ex_x / width
+    local uv_min_y = ex_y / height
+    local uv_max_x = (ex_x + orig_w) / width
+    local uv_max_y = (ex_y + orig_h) / height
+
+    constants[1]  = amount
+    constants[2]  = cos_a
+    constants[3]  = sin_a
+    constants[4]  = q
+
+    constants[5]  = effect_mode
+    constants[6]  = c_order
+    constants[7]  = hide_orig_flag
+    constants[8]  = clamped_mix
+
+    constants[9]  = center_px_x
+    constants[10] = center_px_y
+    constants[11] = clamped_bias
+    constants[12] = falloff
+
+    constants[13] = width
+    constants[14] = height
+    constants[15] = 1.0 / width
+    constants[16] = 1.0 / height
+
+    constants[17] = radius
+    constants[18] = radial_rad
+    constants[19] = scale
+    constants[20] = scale_mode
+
+    constants[21] = falloff_mode
+    constants[22] = c_space
+    constants[23] = orig_w
+    constants[24] = orig_h
+
+    constants[25] = clamped_edge_mask
+    constants[26] = clamped_edge_thresh
+    constants[27] = clamped_jitter
+    constants[28] = s_mode
+
+    constants[29] = uv_min_x
+    constants[30] = uv_min_y
+    constants[31] = uv_max_x
+    constants[32] = uv_max_y
+
+    -- 係数変更時は HLSL側 (omni_ca_rgb / omni_ca_perc / omni_ca_ext) と同期すること
+    local step_factor = (q > 1) and (1.0 / (q - 1)) or 0.0
+    local idx = 32
+    for i = 0, q - 1 do
+        local t = i * step_factor
+        local r_w, g_w, b_w
+        if c_order >= 6 then
+            local u = (c_order == 7) and (1.0 - t) or t
+            r_w = exp(-18.0 * (u - 0.06) * (u - 0.06))
+                + 0.45 * exp(-28.0 * (u - 0.26) * (u - 0.26))
+                + 0.35 * exp(-35.0 * (u - 0.96) * (u - 0.96))
+            g_w = exp(-16.0 * (u - 0.44) * (u - 0.44))
+                + 0.40 * exp(-28.0 * (u - 0.26) * (u - 0.26))
+            b_w = exp(-15.0 * (u - 0.78) * (u - 0.78))
+                + 0.30 * exp(-35.0 * (u - 0.96) * (u - 0.96))
+        else
+            local d1 = (t - 1.0) * 4.0
+            local d2 = (t - 0.5) * 4.0
+            local d3 = t * 4.0
+            local w1 = exp(-0.5 * d1 * d1)
+            local w2 = exp(-0.5 * d2 * d2)
+            local w3 = exp(-0.5 * d3 * d3)
+
+            if c_order == 1 then
+                r_w, g_w, b_w = w3, w1, w2
+            elseif c_order == 2 then
+                r_w, g_w, b_w = w2, w3, w1
+            elseif c_order == 3 then
+                r_w, g_w, b_w = w1, w3, w2
+            elseif c_order == 4 then
+                r_w, g_w, b_w = w2, w1, w3
+            elseif c_order == 5 then
+                r_w, g_w, b_w = w3, w2, w1
+            else
+                r_w, g_w, b_w = w1, w2, w3
+            end
+        end
+        constants[idx + 1] = r_w
+        constants[idx + 2] = g_w
+        constants[idx + 3] = b_w
+        constants[idx + 4] = t
+        idx = idx + 4
+    end
+
+    for _ = q, 63 do
+        constants[idx + 1] = 0.0
+        constants[idx + 2] = 0.0
+        constants[idx + 3] = 0.0
+        constants[idx + 4] = 0.0
+        idx = idx + 4
+    end
+
+    local shader_resources = (clamped_jitter > 0.0)
+        and { "object", "random" }
+        or { "object" }
+
+    local shader_name = "omni_ca_ext"
+    if c_space == 0 then
+        shader_name = "omni_ca_rgb"
+    elseif c_space >= 16 and c_space <= 22 then
+        shader_name = "omni_ca_perc"
+    end
+
+    obj.pixelshader(
+        shader_name,
+        "object",
+        shader_resources,
+        constants,
+        "copy",
+        "clip"
+    )
+end
