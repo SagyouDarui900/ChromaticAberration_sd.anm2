@@ -1,5 +1,6 @@
 --label:画面効果
---information:色ズレ(色収差)
+--information:色ズレ(色収差) v1.1
+-- v1.1 (2026-12-04): アルファ計算修正、CFE-1 部分トーラス対応、エッジ限定の拡張領域対応、減衰上限の Lua/HLSL 統一、hide_orig のズレ0時対応
 --filter
 
 --group:基本設定,true
@@ -131,9 +132,9 @@ float get_falloff(float distance_px, float radius_px, float power, int mode)
         power = max(power, 2.0);
         float numerator = exp2(min(normalized * power, 64.0)) - 1.0;
         float denominator = max(exp2(power) - 1.0, 0.0001);
-        res = min(numerator / denominator, 1000000.0);
+        res = min(numerator / denominator, 100.0);
     } else if (power > 0.0001) {
-        res = min(pow(max(normalized, 1e-6), power), 1000000.0);
+        res = min(pow(max(normalized, 1e-6), power), 100.0);
     }
     return res;
 }
@@ -225,7 +226,8 @@ float4 omni_ca_rgb(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             float lum_u = calc_luma(tex.SampleLevel(smp, clamp(uv - float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
             float lum_d = calc_luma(tex.SampleLevel(smp, clamp(uv + float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
             float grad = length(float2(lum_r - lum_l, lum_d - lum_u));
-            float edge_factor = smoothstep(edge_thresh_val * 0.25, max(edge_thresh_val, 0.001), grad);
+            bool outside_orig = (uv.x < orig_uv_rect.x || uv.x > orig_uv_rect.z || uv.y < orig_uv_rect.y || uv.y > orig_uv_rect.w);
+            float edge_factor = outside_orig ? 1.0 : smoothstep(edge_thresh_val * 0.25, max(edge_thresh_val, 0.001), grad);
             falloff *= lerp(1.0, edge_factor, edge_mask_rate);
         }
 
@@ -249,8 +251,8 @@ float4 omni_ca_rgb(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         float3 sum_lin_rgb  = float3(0.0, 0.0, 0.0);
         float3 sum_alpha_ch = float3(0.0, 0.0, 0.0);
         float3 sum_w        = float3(0.0, 0.0, 0.0);
-        float  sum_black_a  = 0.0;
-        float  sum_total_w  = 0.0;
+
+
 
         float suppress_width = max(0.25, step_factor * 1.15);
 
@@ -312,16 +314,16 @@ float4 omni_ca_rgb(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 ? smoothstep(0.0, suppress_width, abs(s))
                 : 1.0;
             float3 cw = cw_base * suppress;
-            float total_cw = cw.r + cw.g + cw.b;
+
 
             float3 straight_srgb = (smp_col.a > 1e-6)
                 ? (smp_col.rgb / smp_col.a)
                 : float3(0.0, 0.0, 0.0);
 
-            float max_ch = max(straight_srgb.r, max(straight_srgb.g, straight_srgb.b));
-            float black_alpha = max(1.0 - max_ch, 0.0) * smp_col.a;
-            sum_black_a += black_alpha * total_cw;
-            sum_total_w += total_cw;
+
+
+
+
 
             float3 alpha_cw = smp_col.a * cw;
             sum_alpha_ch += alpha_cw;
@@ -346,10 +348,11 @@ float4 omni_ca_rgb(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         );
 
         float3 out_premult_srgb = linear_to_srgb(max(straight_lin, 0.0)) * channel_a;
-        float avg_black_a = (sum_total_w > 1e-7) ? (sum_black_a / sum_total_w) : 0.0;
-        float max_rgb = max(out_premult_srgb.r, max(out_premult_srgb.g, out_premult_srgb.b));
-        float out_alpha = saturate(max(max_rgb, avg_black_a));
+
+
+        float out_alpha = saturate(max(channel_a.r, max(channel_a.g, channel_a.b)));
         float4 final_color = float4(out_premult_srgb, out_alpha);
+        if (base_no_shift) { final_color = float4(0.0, 0.0, 0.0, 0.0); }
 
         float mix_factor = clamp(param_mode.w * 0.01, 0.0, 1.0);
         out_col = (mix_factor <= 0.0) ? final_color : lerp(final_color, orig, mix_factor);
@@ -677,9 +680,9 @@ float get_falloff(float distance_px, float radius_px, float power, int mode)
         power = max(power, 2.0);
         float numerator = exp2(min(normalized * power, 64.0)) - 1.0;
         float denominator = max(exp2(power) - 1.0, 0.0001);
-        res = min(numerator / denominator, 1000000.0);
+        res = min(numerator / denominator, 100.0);
     } else if (power > 0.0001) {
-        res = min(pow(max(normalized, 1e-6), power), 1000000.0);
+        res = min(pow(max(normalized, 1e-6), power), 100.0);
     }
     return res;
 }
@@ -772,7 +775,8 @@ float4 omni_ca_perc(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             float lum_u = calc_luma(tex.SampleLevel(smp, clamp(uv - float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
             float lum_d = calc_luma(tex.SampleLevel(smp, clamp(uv + float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
             float grad = length(float2(lum_r - lum_l, lum_d - lum_u));
-            float edge_factor = smoothstep(edge_thresh_val * 0.25, max(edge_thresh_val, 0.001), grad);
+            bool outside_orig = (uv.x < orig_uv_rect.x || uv.x > orig_uv_rect.z || uv.y < orig_uv_rect.y || uv.y > orig_uv_rect.w);
+            float edge_factor = outside_orig ? 1.0 : smoothstep(edge_thresh_val * 0.25, max(edge_thresh_val, 0.001), grad);
             falloff *= lerp(1.0, edge_factor, edge_mask_rate);
         }
 
@@ -796,8 +800,8 @@ float4 omni_ca_perc(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         float3 sum_space    = float3(0.0, 0.0, 0.0);
         float3 sum_alpha_ch = float3(0.0, 0.0, 0.0);
         float3 sum_w        = float3(0.0, 0.0, 0.0);
-        float  sum_black_a  = 0.0;
-        float  sum_total_w  = 0.0;
+
+
 
         float suppress_width = max(0.25, step_factor * 1.15);
 
@@ -859,16 +863,16 @@ float4 omni_ca_perc(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 ? smoothstep(0.0, suppress_width, abs(s))
                 : 1.0;
             float3 cw = cw_base * suppress;
-            float total_cw = cw.r + cw.g + cw.b;
+
 
             float3 straight_srgb = (smp_col.a > 1e-6)
                 ? (smp_col.rgb / smp_col.a)
                 : float3(0.0, 0.0, 0.0);
 
-            float max_ch = max(straight_srgb.r, max(straight_srgb.g, straight_srgb.b));
-            float black_alpha = max(1.0 - max_ch, 0.0) * smp_col.a;
-            sum_black_a += black_alpha * total_cw;
-            sum_total_w += total_cw;
+
+
+
+
 
             float3 alpha_cw = smp_col.a * cw;
             sum_alpha_ch += alpha_cw;
@@ -899,10 +903,11 @@ float4 omni_ca_perc(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
         float3 restored_srgb = saturate(perc_inverse(transformed_color, color_space));
         float3 out_premult = restored_srgb * channel_a;
-        float avg_black_a = (sum_total_w > 1e-7) ? (sum_black_a / sum_total_w) : 0.0;
-        float max_rgb = max(out_premult.r, max(out_premult.g, out_premult.b));
-        float out_alpha = saturate(max(max_rgb, avg_black_a));
+
+
+        float out_alpha = saturate(max(channel_a.r, max(channel_a.g, channel_a.b)));
         float4 final_color = float4(out_premult, out_alpha);
+        if (base_no_shift) { final_color = float4(0.0, 0.0, 0.0, 0.0); }
 
         float mix_factor = clamp(param_mode.w * 0.01, 0.0, 1.0);
         out_col = (mix_factor <= 0.0) ? final_color : lerp(final_color, orig, mix_factor);
@@ -1582,9 +1587,9 @@ float get_falloff(float distance_px, float radius_px, float power, int mode)
         power = max(power, 2.0);
         float numerator = exp2(min(normalized * power, 64.0)) - 1.0;
         float denominator = max(exp2(power) - 1.0, 0.0001);
-        res = min(numerator / denominator, 1000000.0);
+        res = min(numerator / denominator, 100.0);
     } else if (power > 0.0001) {
-        res = min(pow(max(normalized, 1e-6), power), 1000000.0);
+        res = min(pow(max(normalized, 1e-6), power), 100.0);
     }
     return res;
 }
@@ -1677,7 +1682,8 @@ float4 omni_ca_ext(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             float lum_u = calc_luma(tex.SampleLevel(smp, clamp(uv - float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
             float lum_d = calc_luma(tex.SampleLevel(smp, clamp(uv + float2(0.0, inv_res.y), uv_min, uv_max), 0.0));
             float grad = length(float2(lum_r - lum_l, lum_d - lum_u));
-            float edge_factor = smoothstep(edge_thresh_val * 0.25, max(edge_thresh_val, 0.001), grad);
+            bool outside_orig = (uv.x < orig_uv_rect.x || uv.x > orig_uv_rect.z || uv.y < orig_uv_rect.y || uv.y > orig_uv_rect.w);
+            float edge_factor = outside_orig ? 1.0 : smoothstep(edge_thresh_val * 0.25, max(edge_thresh_val, 0.001), grad);
             falloff *= lerp(1.0, edge_factor, edge_mask_rate);
         }
 
@@ -1696,6 +1702,7 @@ float4 omni_ca_ext(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         bool has_radial = abs(radial_amount) > 0.0001;
         bool has_scale = abs(scale_amount) > 0.0001;
         bool torus_mode = is_torus_space(color_space);
+        bool partial_torus_mode = (color_space == 8);
         float2 center_uv = center_px * inv_res;
         float2 dir = float2(param_geom.y, param_geom.z);
 
@@ -1703,8 +1710,8 @@ float4 omni_ca_ext(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         float3 sum_b_or_sin = float3(0.0, 0.0, 0.0);
         float3 sum_alpha_ch = float3(0.0, 0.0, 0.0);
         float3 sum_w        = float3(0.0, 0.0, 0.0);
-        float  sum_black_a  = 0.0;
-        float  sum_total_w  = 0.0;
+
+
 
         float suppress_width = max(0.25, step_factor * 1.15);
 
@@ -1766,16 +1773,16 @@ float4 omni_ca_ext(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 ? smoothstep(0.0, suppress_width, abs(s))
                 : 1.0;
             float3 cw = cw_base * suppress;
-            float total_cw = cw.r + cw.g + cw.b;
+
 
             float3 straight_srgb = (smp_col.a > 1e-6)
                 ? (smp_col.rgb / smp_col.a)
                 : float3(0.0, 0.0, 0.0);
 
-            float max_ch = max(straight_srgb.r, max(straight_srgb.g, straight_srgb.b));
-            float black_alpha = max(1.0 - max_ch, 0.0) * smp_col.a;
-            sum_black_a += black_alpha * total_cw;
-            sum_total_w += total_cw;
+
+
+
+
 
             float3 alpha_cw = smp_col.a * cw;
             sum_alpha_ch += alpha_cw;
@@ -1788,6 +1795,12 @@ float4 omni_ca_ext(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                     sincos(TWO_PI * working_col, s_vec, c_vec);
                     sum_a_or_cos += c_vec * alpha_cw;
                     sum_b_or_sin += s_vec * alpha_cw;
+                } else if (partial_torus_mode) {
+                    float sx, cx, sz, cz;
+                    sincos(TWO_PI * working_col.x, sx, cx);
+                    sincos(TWO_PI * working_col.z, sz, cz);
+                    sum_a_or_cos += float3(cx, working_col.y, cz) * alpha_cw;
+                    sum_b_or_sin += float3(sx, 0.0, sz) * alpha_cw;
                 } else {
                     sum_a_or_cos += working_col * alpha_cw;
                 }
@@ -1824,6 +1837,18 @@ float4 omni_ca_ext(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 (sum_alpha_ch.g > 1e-7 && mag.g > 1e-6) ? wrap01(atan2(mean_s.g, mean_c.g) / TWO_PI) : fallback_space.g,
                 (sum_alpha_ch.b > 1e-7 && mag.b > 1e-6) ? wrap01(atan2(mean_s.b, mean_c.b) / TWO_PI) : fallback_space.b
             );
+        } else if (partial_torus_mode) {
+            float mean_cx = (sum_alpha_ch.r > 1e-7) ? (sum_a_or_cos.r / sum_alpha_ch.r) : 0.0;
+            float mean_sx = (sum_alpha_ch.r > 1e-7) ? (sum_b_or_sin.r / sum_alpha_ch.r) : 0.0;
+            float mag_x = sqrt(mean_cx * mean_cx + mean_sx * mean_sx);
+            float mean_cz = (sum_alpha_ch.b > 1e-7) ? (sum_a_or_cos.b / sum_alpha_ch.b) : 0.0;
+            float mean_sz = (sum_alpha_ch.b > 1e-7) ? (sum_b_or_sin.b / sum_alpha_ch.b) : 0.0;
+            float mag_z = sqrt(mean_cz * mean_cz + mean_sz * mean_sz);
+            transformed_color = float3(
+                (sum_alpha_ch.r > 1e-7 && mag_x > 1e-6) ? wrap01(atan2(mean_sx, mean_cx) / TWO_PI) : fallback_space.r,
+                (sum_alpha_ch.g > 1e-7) ? (sum_a_or_cos.g / sum_alpha_ch.g) : fallback_space.g,
+                (sum_alpha_ch.b > 1e-7 && mag_z > 1e-6) ? wrap01(atan2(mean_sz, mean_cz) / TWO_PI) : fallback_space.b
+            );
         } else {
             transformed_color = float3(
                 (sum_alpha_ch.r > 1e-7) ? (sum_a_or_cos.r / sum_alpha_ch.r) : fallback_space.r,
@@ -1834,10 +1859,11 @@ float4 omni_ca_ext(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
         float3 restored_srgb = saturate(color_inverse(transformed_color, color_space));
         float3 out_premult = restored_srgb * channel_a;
-        float avg_black_a = (sum_total_w > 1e-7) ? (sum_black_a / sum_total_w) : 0.0;
-        float max_rgb = max(out_premult.r, max(out_premult.g, out_premult.b));
-        float out_alpha = saturate(max(max_rgb, avg_black_a));
+
+
+        float out_alpha = saturate(max(channel_a.r, max(channel_a.g, channel_a.b)));
         float4 final_color = float4(out_premult, out_alpha);
+        if (base_no_shift) { final_color = float4(0.0, 0.0, 0.0, 0.0); }
 
         float mix_factor = clamp(param_mode.w * 0.01, 0.0, 1.0);
         out_col = (mix_factor <= 0.0) ? final_color : lerp(final_color, orig, mix_factor);
